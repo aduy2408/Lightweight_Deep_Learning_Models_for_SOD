@@ -14,11 +14,45 @@ import torch.nn.functional as F
 from ultralytics.utils import LOGGER
 from ultralytics.utils.metrics import CITYSCAPES_WEIGHT, OKS_SIGMA, RLE_WEIGHT, box_iou
 from ultralytics.utils.ops import crop_mask, xywh2xyxy, xyxy2xywh
-from ultralytics.utils.tal import RotatedTaskAlignedAssigner, TaskAlignedAssigner, dist2bbox, dist2rbox, make_anchors
+from ultralytics.utils.tal import (
+    RotatedTaskAlignedAssigner,
+    SupportAwareTaskAlignedAssigner,
+    TaskAlignedAssigner,
+    dist2bbox,
+    dist2rbox,
+    make_anchors,
+)
 from ultralytics.utils.torch_utils import autocast
 
 from .metrics import bbox_iou, probiou
 from .tal import bbox2dist, rbox2dist
+
+
+def _level_label(stride: float) -> str:
+    """Return a stable P-level label from an actual Detect stride."""
+    stride = float(stride)
+    exponent = round(math.log2(stride)) if stride > 0 else -1
+    return f"p{exponent}" if 2**exponent == stride else f"stride{int(stride)}"
+
+
+def localization_distillation_loss(
+    student_logits: torch.Tensor,
+    teacher_logits: torch.Tensor,
+    positive_mask: torch.Tensor,
+    lambda_ld: float,
+) -> torch.Tensor:
+    """Detached teacher-to-student DFL distribution KL used by N3."""
+    if student_logits.shape != teacher_logits.shape:
+        raise ValueError("Localization Distillation requires equal student and teacher DFL shapes")
+    if lambda_ld < 0:
+        raise ValueError("lambda_ld must be non-negative")
+    if lambda_ld == 0 or not positive_mask.any():
+        return student_logits.sum() * 0.0
+    teacher_prob = F.softmax(teacher_logits.float(), dim=-1).detach()
+    divergence = F.kl_div(
+        F.log_softmax(student_logits.float(), dim=-1), teacher_prob, reduction="none"
+    ).sum(-1)
+    return divergence[positive_mask].mean().to(student_logits.dtype) * float(lambda_ld)
 
 
 @dataclass(frozen=True)
@@ -160,6 +194,54 @@ class FocalLoss(nn.Module):
             alpha_factor = label * self.alpha + (1 - label) * (1 - self.alpha)
             loss *= alpha_factor
         return loss.mean(1).sum()
+
+
+class GHMCClassificationLoss(nn.Module):
+    """GHM-C style BCE for a dense detector (Li et al., AAAI 2019).
+
+    The harmonizing weight is computed from the detached gradient magnitude
+    ``|sigmoid(logit) - target|`` in a minibatch. This is deliberately a full
+    classification-loss alternative, including negatives; it is not combined
+    with FTSC positive evidence weights.
+    """
+
+    def __init__(self, bins: int = 10, momentum: float = 0.75) -> None:
+        super().__init__()
+        if bins < 2:
+            raise ValueError("GHM-C requires at least two gradient bins.")
+        if not 0.0 <= momentum < 1.0:
+            raise ValueError("GHM-C momentum must lie in [0, 1).")
+        self.bins = int(bins)
+        self.momentum = float(momentum)
+        self.register_buffer("acc_sum", torch.zeros(self.bins), persistent=True)
+
+    def forward(
+        self,
+        logits: torch.Tensor,
+        targets: torch.Tensor,
+        normalizer: torch.Tensor | float,
+        class_weights: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Return GHM-weighted BCE on YOLO's native classification-loss scale.
+
+        GHM determines the *relative* contribution of dense anchors, whereas
+        ``normalizer`` preserves YOLO's ``sum(target_scores)`` normalization.
+        Without this final normalization, the vast number of background
+        anchors changes the classification-to-box/DFL loss ratio and makes an
+        R3 comparison with the standard YOLO objective invalid.
+        """
+        with torch.no_grad():
+            grad = (logits.sigmoid() - targets).abs()
+            bin_index = (grad * self.bins).long().clamp_max(self.bins - 1)
+            counts = torch.bincount(bin_index.reshape(-1), minlength=self.bins).to(dtype=logits.dtype)
+            self.acc_sum.mul_(self.momentum).add_(counts.to(self.acc_sum), alpha=1.0 - self.momentum)
+            effective_counts = torch.where(self.acc_sum > 0, self.acc_sum, counts.to(self.acc_sum)).clamp_min(1.0)
+            weights = logits.numel() / effective_counts[bin_index]
+            weights = weights / weights.mean().clamp_min(1e-9)
+        loss = F.binary_cross_entropy_with_logits(logits, targets, reduction="none") * weights
+        if class_weights is not None:
+            loss *= class_weights
+        return loss.sum() / normalizer
 
 
 class DFLoss(nn.Module):
@@ -362,21 +444,22 @@ class BboxLoss(nn.Module):
         imgsz: torch.Tensor,
         stride: torch.Tensor,
         quality_weights: torch.Tensor | None = None,
-        ftsc_box_weights: torch.Tensor | None = None,
-        ftsc_dfl_weights: torch.Tensor | None = None,
+        box_weights: torch.Tensor | None = None,
+        dfl_weights: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute IoU and DFL losses for bounding boxes."""
         weight = target_scores.sum(-1)[fg_mask].unsqueeze(-1)
         if quality_weights is not None:
             weight = weight * quality_weights.to(device=weight.device, dtype=weight.dtype).view(-1, 1)
-        box_weight = weight if ftsc_box_weights is None else weight * ftsc_box_weights.to(weight).view(-1, 1)
-        dfl_weight = weight if ftsc_dfl_weights is None else weight * ftsc_dfl_weights.to(weight).view(-1, 1)
+        iou_weight = weight
+        if box_weights is not None:
+            iou_weight = iou_weight * box_weights.to(device=weight.device, dtype=weight.dtype).view(-1, 1)
         if self.wise_iou is None:
             iou = bbox_iou(pred_bboxes[fg_mask], target_bboxes[fg_mask], xywh=False, CIoU=True)
-            loss_iou = ((1.0 - iou) * box_weight).sum() / target_scores_sum
+            loss_iou = ((1.0 - iou) * iou_weight).sum() / target_scores_sum
         else:
             iou_loss, _ = self.wise_iou(pred_bboxes[fg_mask], target_bboxes[fg_mask])
-            loss_iou = (iou_loss.unsqueeze(-1) * box_weight).sum() / target_scores_sum
+            loss_iou = (iou_loss.unsqueeze(-1) * iou_weight).sum() / target_scores_sum
 
         # DFL loss
         if self.dfl_loss:
@@ -407,6 +490,9 @@ class BboxLoss(nn.Module):
                     loss_dfl[~positive_is_p2] = self.dfl_loss(
                         positive_pred[~positive_is_p2].flatten(0, 1), positive_target[~positive_is_p2]
                     )
+            dfl_weight = weight
+            if dfl_weights is not None:
+                dfl_weight = dfl_weight * dfl_weights.to(device=weight.device, dtype=weight.dtype).view(-1, 1)
             loss_dfl = loss_dfl * dfl_weight
             loss_dfl = loss_dfl.sum() / target_scores_sum
         else:
@@ -418,8 +504,12 @@ class BboxLoss(nn.Module):
             pred_dist = pred_dist * stride
             pred_dist[..., 0::2] /= imgsz[1]
             pred_dist[..., 1::2] /= imgsz[0]
+            dfl_weight = weight
+            if dfl_weights is not None:
+                dfl_weight = dfl_weight * dfl_weights.to(device=weight.device, dtype=weight.dtype).view(-1, 1)
             loss_dfl = (
-                F.l1_loss(pred_dist[fg_mask], target_ltrb[fg_mask], reduction="none").mean(-1, keepdim=True) * dfl_weight
+                F.l1_loss(pred_dist[fg_mask], target_ltrb[fg_mask], reduction="none").mean(-1, keepdim=True)
+                * dfl_weight
             )
             loss_dfl = loss_dfl.sum() / target_scores_sum
 
@@ -808,14 +898,23 @@ class v8DetectionLoss:
     """Criterion class for computing training losses for YOLOv8 object detection."""
 
     def __init__(
-        self, model: torch.nn.Module, tal_topk: int = 10, tal_topk2: int | None = None
+        self,
+        model: torch.nn.Module,
+        tal_topk: int = 10,
+        tal_topk2: int | None = None,
+        enable_ftsc: bool = True,
     ):  # model must be de-paralleled
         """Initialize v8DetectionLoss with model parameters and task-aligned assignment settings."""
         device = next(model.parameters()).device  # get model device
         h = model.args  # hyperparameters
         self.model = model
+        self.assignment_override: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        self.last_assignment: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None
 
         m = model.model[-1]  # Detect() module
+        self.capture_assignment = bool(getattr(m, "hbs_enabled", False))
+        self.ftsc_calibrator = getattr(m, "ftsc_calibrator", None) if enable_ftsc else None
+        self.ftsc_metrics: dict[str, float] = {}
         self.bce = nn.BCEWithLogitsLoss(reduction="none")
         self.vfl = (
             VarifocalLoss(
@@ -826,6 +925,25 @@ class v8DetectionLoss:
             if bool(getattr(h, "vfl", False))
             else None
         )
+        ghm = dict(getattr(m, "ghm_config", {}))
+        self.ghm_cls = bool(ghm.get("enabled", False))
+        self.ghm_cls_loss = (
+            GHMCClassificationLoss(
+                bins=int(ghm.get("bins", 10)),
+                momentum=float(ghm.get("momentum", 0.75)),
+            ).to(device)
+            if self.ghm_cls
+            else None
+        )
+        if self.ghm_cls and self.vfl is not None:
+            raise ValueError("GHM-C and Varifocal Loss are mutually exclusive classification objectives.")
+        if self.ghm_cls and bool(getattr(h, "cls_iou_target", False)):
+            raise ValueError("GHM-C uses standard TAL targets; disable cls_iou_target.")
+        if self.ghm_cls and self.ftsc_calibrator is not None:
+            raise ValueError("GHM-C replaces FTSC positive reweighting; configure ftsc.enabled=false.")
+        if self.ftsc_calibrator is not None and self.ftsc_calibrator.classification_replacement == "deim_mal":
+            if self.vfl is not None or bool(getattr(h, "cls_iou_target", False)):
+                raise ValueError("DEIM-MAL requires the default TAL-BCE classification path.")
         self.hyp = h
         self.stride = m.stride  # model strides
         self.nc = m.nc  # number of classes
@@ -835,31 +953,42 @@ class v8DetectionLoss:
 
         self.use_dfl = m.reg_max > 1
 
+        self.localization_distill_enabled = bool(getattr(h, "localization_distill", False))
+        self.localization_distill_lambda = float(getattr(h, "localization_distill_lambda", 0.1))
+        self.localization_distill_teacher = getattr(model, "_ftsc_localization_teacher", None)
+        if self.localization_distill_enabled and self.localization_distill_teacher is None:
+            raise ValueError("localization_distill requires an explicit frozen teacher attached by the runner")
+        if self.localization_distill_enabled and self.localization_distill_lambda < 0:
+            raise ValueError("localization_distill_lambda must be non-negative")
+        if self.localization_distill_teacher is not None:
+            self.localization_distill_teacher.to(device)
+            self.localization_distill_teacher.eval()
+            for parameter in self.localization_distill_teacher.parameters():
+                parameter.requires_grad_(False)
+        self.localization_distill_metrics: dict[str, float] = {}
+
         # Class weights for handling imbalanced datasets
         self.class_weights = getattr(model, "class_weights", None)
         if self.class_weights is not None:
             self.class_weights = self.class_weights.to(device).view(1, 1, -1)
 
-        self.assigner = TaskAlignedAssigner(
-            topk=int(getattr(h, "tal_topk", tal_topk)),
-            num_classes=self.nc,
-            alpha=float(getattr(h, "tal_alpha", 0.5)),
-            beta=float(getattr(h, "tal_beta", 6.0)),
-            stride=self.stride.tolist(),
-            topk2=tal_topk2,
+        assigner_kwargs = {
+            "topk": int(getattr(h, "tal_topk", tal_topk)),
+            "num_classes": self.nc,
+            "alpha": float(getattr(h, "tal_alpha", 0.5)),
+            "beta": float(getattr(h, "tal_beta", 6.0)),
+            "stride": self.stride.tolist(),
+            "topk2": tal_topk2,
+        }
+        self.assigner = (
+            SupportAwareTaskAlignedAssigner(
+                **assigner_kwargs,
+                support_topk=int(getattr(h, "support_assignment_topk", 5)),
+            )
+            if bool(getattr(h, "support_assignment", False))
+            else TaskAlignedAssigner(**assigner_kwargs)
         )
-        # FTAL changes BCE classification targets after standard TAL assignment;
-        # it remains opt-in so existing experiments are unaffected.
-        self.factorized_tal_target = bool(getattr(h, "factorized_tal_target", False))
-        self.factorized_tal_tau = float(getattr(h, "factorized_tal_tau", 0.75))
-        self.factorized_tal_kappa = float(getattr(h, "factorized_tal_kappa", 1.5))
-        self.factorized_tal_lambda = float(getattr(h, "factorized_tal_lambda", 0.5))
-        self.factorized_tal_s_max = float(getattr(h, "factorized_tal_s_max", 32.0))
-        self.factorized_tal_warmup_start = int(getattr(h, "factorized_tal_warmup_start", 5))
-        self.factorized_tal_warmup_end = int(getattr(h, "factorized_tal_warmup_end", 15))
-        self.factorized_tal_p2_only = bool(getattr(h, "factorized_tal_p2_only", True))
-        if self.factorized_tal_target and (self.vfl is not None or bool(getattr(h, "cls_iou_target", False))):
-            raise ValueError("Factorized TAL requires the default TAL-BCE classification loss.")
+        self.support_assignment_metrics: dict[str, float] = {}
         self.bbox_loss = BboxLoss(
             m.reg_max,
             iou_loss=getattr(h, "bbox_iou_loss", "ciou"),
@@ -935,6 +1064,8 @@ class v8DetectionLoss:
         if self.dgfe_spatial_target_mode not in {"iou", "edge_error"}:
             raise ValueError("dgfe_spatial_target_mode must be 'iou' or 'edge_error'.")
         self.dgfe_edge_error_norm = max(float(getattr(h, "dgfe_edge_error_norm", 0.25)), 1e-9)
+        self.p2_detail_rec_gain = float(getattr(h, "p2_detail_rec_gain", 0.0))
+        self.p2_detail_metrics = {}
         self.rank_gain = float(getattr(h, "rank_loss", 0.0))
         self.rank_tau = float(getattr(h, "rank_tau", 0.25))
         self.rank_iou_margin = float(getattr(h, "rank_iou_margin", 0.10))
@@ -953,6 +1084,14 @@ class v8DetectionLoss:
         self.loc_assign_max_stride = float(getattr(h, "loc_assign_max_stride", 8.0))
         self.loc_assign_center_radius = float(getattr(h, "loc_assign_center_radius", 2.5))
         self.loc_assign_weight = float(getattr(h, "loc_assign_weight", 0.5))
+        if self.ftsc_calibrator is not None and self.loc_assign:
+            raise ValueError("Anchor-free FTSC is assignment-preserving and is incompatible with loc_assign.")
+        if (
+            self.ftsc_calibrator is not None
+            and "dfl_distribution" in self.ftsc_calibrator.evidence_names
+            and getattr(m, "p2_dfl_bins", getattr(m, "p3_dfl_bins", None)) is not None
+        ):
+            raise ValueError("FTSC DFL-distribution evidence currently requires uniform DFL bins.")
         self.detect_head = m
         self.box_consensus_gain = float(getattr(h, "box_consensus_gain", 0.0))
         self.box_consensus_warmup_start = int(getattr(h, "box_consensus_warmup_start", 5))
@@ -979,6 +1118,101 @@ class v8DetectionLoss:
         self.dfl_residual = bool(getattr(m, "dfl_residual", False))
         self.dfl_residual_scale = float(getattr(m, "dfl_residual_scale", getattr(h, "dfl_residual_scale", 0.25)))
         self.proj = torch.arange(m.reg_max, dtype=torch.float, device=device)
+
+    @staticmethod
+    def _ftsc_correlation(left: torch.Tensor, right: torch.Tensor) -> float:
+        """Return a finite detached Pearson correlation for FTSC diagnostics."""
+        if left.numel() < 2 or right.numel() != left.numel():
+            return 0.0
+        left = left.detach().float().flatten()
+        right = right.detach().float().flatten()
+        left = left - left.mean()
+        right = right - right.mean()
+        denominator = left.square().sum().sqrt() * right.square().sum().sqrt()
+        if float(denominator.item()) <= 1e-12:
+            return 0.0
+        return float((left * right).sum().div(denominator).item())
+
+    @staticmethod
+    def _post_tal_support_metrics(
+        mask_gt: torch.Tensor,
+        fg_mask: torch.Tensor,
+        target_gt_idx: torch.Tensor,
+        flat_stride: torch.Tensor,
+        strides: torch.Tensor,
+    ) -> dict[str, float]:
+        """Collect assignment support counts before any FTSC reweighting.
+
+        ``mask_gt`` is built before TAL and therefore retains GTs with zero
+        positives.  The returned values beginning with ``_tal_`` are raw
+        sufficient statistics; DetectionModel aggregates these across batches
+        and derives fractions only once at epoch end.
+        """
+        batch_size, max_gt = mask_gt.shape[:2]
+        valid_gt = mask_gt.squeeze(-1).bool()
+        gt_count = int(valid_gt.sum().item())
+        positive_count = int(fg_mask.sum().item())
+        if fg_mask.any():
+            batch_ids = torch.arange(batch_size, device=fg_mask.device).view(-1, 1).expand_as(fg_mask)[fg_mask]
+            gt_ids = target_gt_idx[fg_mask].long()
+            linear = batch_ids * max_gt + gt_ids
+            support_dense = torch.zeros(batch_size * max_gt, device=fg_mask.device, dtype=torch.long)
+            support_dense.scatter_add_(0, linear, torch.ones_like(linear, dtype=torch.long))
+            support_dense = support_dense.view(batch_size, max_gt)
+        else:
+            support_dense = torch.zeros((batch_size, max_gt), device=fg_mask.device, dtype=torch.long)
+        support = support_dense[valid_gt]
+        histogram = torch.bincount(support.clamp_max(16), minlength=17) if support.numel() else torch.zeros(17, device=fg_mask.device, dtype=torch.long)
+        metrics: dict[str, float] = {
+            "_tal_gt_count": float(gt_count),
+            "_tal_positive_count": float(positive_count),
+        }
+        for index, value in enumerate(histogram.tolist()):
+            metrics[f"_tal_support_bin_{index}"] = float(value)
+
+        # Per-level support is derived from the same TAL foreground mask.  It
+        # never changes assignment and remains valid for non-contiguous levels.
+        level_counts: dict[int, torch.Tensor] = {}
+        for stride in strides.detach().cpu().tolist():
+            level_mask = flat_stride == float(stride)
+            level_fg = fg_mask & level_mask.unsqueeze(0)
+            if level_fg.any():
+                level_batch = torch.arange(batch_size, device=fg_mask.device).view(-1, 1).expand_as(fg_mask)[level_fg]
+                level_gt = target_gt_idx[level_fg].long()
+                level_linear = level_batch * max_gt + level_gt
+                dense = torch.zeros(batch_size * max_gt, device=fg_mask.device, dtype=torch.long)
+                dense.scatter_add_(0, level_linear, torch.ones_like(level_linear, dtype=torch.long))
+                level_counts[int(round(float(stride)))] = dense.view(batch_size, max_gt)
+            else:
+                level_counts[int(round(float(stride)))] = torch.zeros((batch_size, max_gt), device=fg_mask.device, dtype=torch.long)
+            label = _level_label(float(stride))
+            metrics[f"_tal_positive_count_{label}"] = float(level_counts[int(round(float(stride)))].sum().item())
+
+        p2 = level_counts.get(4, torch.zeros_like(support_dense))[valid_gt]
+        p3 = level_counts.get(8, torch.zeros_like(support_dense))[valid_gt]
+        metrics["_tal_gt_support_p2_only_count"] = float(((p2 > 0) & (p3 == 0)).sum().item())
+        metrics["_tal_gt_support_p3_only_count"] = float(((p2 == 0) & (p3 > 0)).sum().item())
+        metrics["_tal_gt_support_p2_p3_count"] = float(((p2 > 0) & (p3 > 0)).sum().item())
+        metrics["_tal_gt_support_ge2_count"] = float((support >= 2).sum().item())
+        return metrics
+
+    @staticmethod
+    def _apply_ftsc_positive_cls_weights(
+        cls_weights: torch.Tensor,
+        target_scores: torch.Tensor,
+        fg_mask: torch.Tensor,
+        positive_weights: torch.Tensor,
+    ) -> torch.Tensor:
+        """Apply positive FTSC weights only to target-class classification elements."""
+        if positive_weights.numel() != int(fg_mask.sum().item()):
+            raise ValueError("FTSC requires one classification weight per TAL positive.")
+        dense_positive_weights = cls_weights.new_ones(fg_mask.shape)
+        dense_positive_weights[fg_mask] = positive_weights.to(dtype=cls_weights.dtype)
+        return cls_weights * torch.where(
+            target_scores > 0,
+            dense_positive_weights.unsqueeze(-1),
+            torch.ones_like(cls_weights),
+        )
 
     def preprocess(self, targets: torch.Tensor, batch_size: int, scale_tensor: torch.Tensor) -> torch.Tensor:
         """Preprocess targets by converting to tensor format and scaling coordinates."""
@@ -1037,56 +1271,6 @@ class v8DetectionLoss:
                     min=0, max=max(self.reg_max - 1, 0)
                 )
         return dist2bbox(pred_dist, anchor_points, xywh=False)
-
-    def factorized_tal_cls_targets(
-        self,
-        target_scores: torch.Tensor,
-        gt_bboxes: torch.Tensor,
-        target_gt_idx: torch.Tensor,
-        fg_mask: torch.Tensor,
-        n_p2: int,
-        pred_bboxes: torch.Tensor,
-        stride_tensor: torch.Tensor,
-    ) -> torch.Tensor:
-        """Sharpen standard TAL ranking for P2 positives assigned to small GTs."""
-        epoch = int(getattr(self, "epoch", 0))
-        if epoch < self.factorized_tal_warmup_start or not fg_mask.any():
-            return target_scores
-        ramp = 1.0
-        if self.factorized_tal_warmup_end > self.factorized_tal_warmup_start:
-            ramp = (epoch - self.factorized_tal_warmup_start) / (
-                self.factorized_tal_warmup_end - self.factorized_tal_warmup_start
-            )
-        lam = self.factorized_tal_lambda * min(max(ramp, 0.0), 1.0)
-        if lam <= 0:
-            return target_scores
-
-        out = target_scores.clone()
-        positives = fg_mask.clone()
-        if self.factorized_tal_p2_only:
-            positives[:, n_p2:] = False
-        eps = torch.finfo(target_scores.dtype).eps
-        for batch_index in range(target_scores.shape[0]):
-            for gt_index in target_gt_idx[batch_index, positives[batch_index]].unique():
-                group = positives[batch_index] & (target_gt_idx[batch_index] == gt_index)
-                if not group.any():
-                    continue
-                gt_box = gt_bboxes[batch_index, gt_index]
-                if (gt_box[2:] - gt_box[:2]).clamp_min(eps).prod().sqrt() >= self.factorized_tal_s_max:
-                    continue
-                q = target_scores[batch_index, group]
-                q_score = q.sum(-1)
-                gt_box_grid = (gt_box / stride_tensor[group]).detach()
-                iou = bbox_iou(
-                    pred_bboxes[batch_index, group].detach(), gt_box_grid, xywh=False, CIoU=False
-                ).squeeze(-1).clamp(0)
-                q_new_score = iou.max().clamp_min(eps).pow(self.factorized_tal_tau) * (
-                    q_score / q_score.max().clamp_min(eps)
-                ).clamp(0, 1).pow(self.factorized_tal_kappa)
-                scale = (q_new_score / q_score.clamp_min(eps)).unsqueeze(-1)
-                q_new = torch.where(q > 0, q * scale, q)
-                out[batch_index, group] = q + lam * (q_new - q)
-        return out
 
     def pairwise_ranking_loss(
         self,
@@ -1441,6 +1625,39 @@ class v8DetectionLoss:
         factor = self.dgfe_spatial_warmup_start + (1.0 - self.dgfe_spatial_warmup_start) * t
         return self.dgfe_spatial_gain * factor
 
+    @staticmethod
+    def _p2_detail_aux_list(preds: dict[str, Any]) -> list[dict[str, torch.Tensor]]:
+        aux = preds.get("p2_detail_aux")
+        if aux is None:
+            return []
+        return aux if isinstance(aux, list) else [aux]
+
+    def _p2_detail_reconstruction_loss(self, preds: dict[str, Any]) -> torch.Tensor:
+        aux_list = self._p2_detail_aux_list(preds)
+        if not aux_list:
+            return preds["boxes"].sum() * 0.0
+
+        losses = []
+        mask_fraction = []
+        for aux in aux_list:
+            pred, target, mask = aux.get("detail_pred"), aux.get("detail_target"), aux.get("detail_mask")
+            if pred is None or target is None or mask is None:
+                continue
+            mask = mask.to(device=pred.device, dtype=pred.dtype)
+            if mask.shape[-2:] != pred.shape[-2:]:
+                mask = F.interpolate(mask, size=pred.shape[-2:], mode="nearest")
+            mask = mask.expand_as(pred)
+            denom = mask.sum().clamp_min(1.0)
+            target = target.to(device=pred.device, dtype=pred.dtype)
+            losses.append(F.smooth_l1_loss(pred * mask, target * mask, reduction="sum") / denom)
+            mask_fraction.append(mask[:, :1].mean().detach())
+        raw = torch.stack(losses).mean() if losses else preds["boxes"].sum() * 0.0
+        self.p2_detail_metrics = {
+            "p2_detail_raw_loss": float(raw.detach().item()),
+            "p2_detail_mask_fraction": float(torch.stack(mask_fraction).mean().item()) if mask_fraction else 0.0,
+        }
+        return raw
+
     def get_assigned_targets_and_loss(self, preds: dict[str, torch.Tensor], batch: dict[str, Any]) -> tuple:
         """Calculate the sum of the loss for box, cls and dfl multiplied by batch size and return foreground mask and
         target indices.
@@ -1454,9 +1671,10 @@ class v8DetectionLoss:
             + int(self.box_consensus_gain > 0)
             + int(self.psd_enabled)
             + int(self.dgfe_rec_gain > 0)
-            + int(self.dgfe_spatial_gain > 0),
+            + int(self.dgfe_spatial_gain > 0)
+            + int(self.p2_detail_rec_gain > 0),
             device=self.device,
-        )  # box, cls, dfl[, boundary][, loc_quality][, quality][, rank][, psd][, dgfe_rec][, dgfe_spatial]
+        )  # box, cls, dfl[, boundary][, loc_quality][, quality][, rank][, psd][, dgfe_rec][, dgfe_spatial][, p2_detail]
         pred_distri, pred_scores = (
             preds["boxes"].permute(0, 2, 1).contiguous(),
             preds["scores"].permute(0, 2, 1).contiguous(),
@@ -1478,15 +1696,36 @@ class v8DetectionLoss:
         # Pboxes
         pred_bboxes = self.bbox_decode(anchor_points, pred_distri, pred_residual, stride_tensor)  # xyxy
 
-        _, target_bboxes, target_scores, fg_mask, target_gt_idx = self.assigner(
-            pred_scores.detach().sigmoid(),
-            (pred_bboxes.detach() * stride_tensor).type(gt_bboxes.dtype),
-            anchor_points * stride_tensor,
-            gt_labels,
-            gt_bboxes,
-            mask_gt,
-        )
+        if self.assignment_override is None:
+            _, target_bboxes, target_scores, fg_mask, target_gt_idx = self.assigner(
+                pred_scores.detach().sigmoid(),
+                (pred_bboxes.detach() * stride_tensor).type(gt_bboxes.dtype),
+                anchor_points * stride_tensor,
+                gt_labels,
+                gt_bboxes,
+                mask_gt,
+            )
+        else:
+            target_bboxes, target_scores, fg_mask, target_gt_idx = self.assignment_override
+            self.assignment_override = None
+            expected_shape = pred_scores.shape[:2]
+            if target_bboxes.shape[:2] != expected_shape or target_scores.shape[:2] != expected_shape:
+                raise ValueError("Reused TAL assignment does not match the auxiliary prediction shape.")
+            target_bboxes = target_bboxes.to(device=self.device, dtype=gt_bboxes.dtype)
+            target_scores = target_scores.to(device=self.device, dtype=pred_scores.dtype)
+            fg_mask = fg_mask.to(device=self.device)
+            target_gt_idx = target_gt_idx.to(device=self.device)
+        self.support_assignment_metrics = dict(getattr(self.assigner, "last_metrics", {}))
         fg_mask = fg_mask.bool()
+        flat_stride = stride_tensor.squeeze(-1)
+        post_tal_support_metrics = self._post_tal_support_metrics(
+            mask_gt, fg_mask, target_gt_idx, flat_stride, self.stride
+        )
+        self.last_assignment = (
+            tuple(value.detach().clone() for value in (target_bboxes, target_scores, fg_mask, target_gt_idx))
+            if self.capture_assignment
+            else None
+        )
         n_p2 = math.prod(preds["feats"][0].shape[2:])
         self.dbss_assignment_context = {
             "p2_fg_mask": fg_mask[:, :n_p2].detach(),
@@ -1501,16 +1740,16 @@ class v8DetectionLoss:
         h2, w2 = preds["feats"][0].shape[-2:]
         drop_mask = torch.zeros((batch_size, 1, h2, w2), device=self.device, dtype=dtype)
         aux_fg_mask = torch.zeros((batch_size, n_p2), device=self.device, dtype=torch.bool)
-
+        
         # Diagnostic metrics variables
         total_eligible_gt = 0
         total_alt_supports_found = 0
-
+        
         if self.psd_enabled and fg_mask[:, :n_p2].any():
             p2_fg = fg_mask[:, :n_p2]
             p2_gt_idx = target_gt_idx[:, :n_p2]
             p2_scores = target_scores[:, :n_p2].sum(-1)  # alignment quality sum (classes)
-
+            
             for b in range(batch_size):
                 valid_gt_num = int(mask_gt[b].sum().item())
                 for g in range(valid_gt_num):
@@ -1518,11 +1757,11 @@ class v8DetectionLoss:
                     count = int(p_g_mask.sum().item())
                     if count < self.psd_min_count:
                         continue
-
+                    
                     # Find dominant support
                     g_scores = torch.where(p_g_mask, p2_scores[b], p2_scores.new_full(p2_scores[b].shape, -1.0))
                     i_g_star = int(g_scores.argmax().item())
-
+                    
                     # Build list of valid centers that have at least one alternative support within radius
                     pos_indices = p_g_mask.nonzero(as_tuple=False).squeeze(-1).tolist()
                     valid_centers = {}
@@ -1537,10 +1776,10 @@ class v8DetectionLoss:
                                 alts.append(j)
                         if alts:
                             valid_centers[i] = alts
-
+                            
                     if not valid_centers:
                         continue
-
+                        
                     # Select i_center
                     i_center = None
                     if self.psd_mode == "dominant":
@@ -1553,44 +1792,212 @@ class v8DetectionLoss:
                     elif self.psd_mode == "none":
                         if i_g_star in valid_centers:
                             i_center = i_g_star
-
+                            
                     if i_center is None:
                         continue
-
+                        
                     # Decide on intervention with probability self.psd_prob (or run matches)
                     do_drop = (float(torch.rand(1).item()) < self.psd_prob) or (self.psd_mode == "none")
                     if do_drop:
                         total_eligible_gt += 1
-
+                        
                         if self.psd_mode != "none":
                             y_mask, x_mask = i_center // w2, i_center % w2
                             drop_mask[b, 0, y_mask, x_mask] = 1.0
-
+                            
                         # Set alternative supports in aux_fg_mask
                         alt_candidates = valid_centers[i_center]
                         cand_tensor = torch.tensor(alt_candidates, device=self.device, dtype=torch.long)
                         cand_scores = p2_scores[b, cand_tensor]
                         topk_num = min(self.psd_aux_topk, len(alt_candidates))
                         topk_indices = cand_tensor[cand_scores.topk(topk_num).indices]
-
+                        
                         aux_fg_mask[b, topk_indices] = True
                         total_alt_supports_found += topk_num
 
         target_scores_sum = max(target_scores.sum(), 1)
+        # TAL ends above. Everything below consumes its assignment without
+        # changing target_scores, fg_mask, target_gt_idx, or positive count.
+        target_bboxes_scaled = target_bboxes / stride_tensor
+        realized_iou = None
+        if self.ftsc_calibrator is not None and fg_mask.any():
+            realized_iou = bbox_iou(
+                pred_bboxes.detach()[fg_mask],
+                target_bboxes_scaled[fg_mask],
+                xywh=False,
+                CIoU=False,
+            ).squeeze(-1).clamp(0, 1).detach()
+        ftsc_weights = None
+        self.ftsc_metrics = dict(self.support_assignment_metrics)
+        self.ftsc_metrics.update(post_tal_support_metrics)
+        if fg_mask.any():
+            assigned_scores = target_scores.sum(-1)[fg_mask].detach().float()
+            self.ftsc_metrics.update(
+                {
+                    "support_assigned_target_score_mean": float(assigned_scores.mean().item()),
+                    "support_assigned_target_score_std": float(assigned_scores.std(unbiased=False).item()),
+                    "support_assigned_realized_iou_mean": float(realized_iou.mean().item()) if realized_iou is not None else 0.0,
+                    "support_assigned_realized_iou_std": float(realized_iou.std(unbiased=False).item()) if realized_iou is not None else 0.0,
+                }
+            )
+        # YOLODataset.collate_fn keeps arbitrary per-sample metadata as a tuple;
+        # accept both tuple and list so the existing AdaptiveZoom diagnostics
+        # survive collation into the training batch.
+        zoom_records = batch.get("adaptive_zoom")
+        if isinstance(zoom_records, (list, tuple)) and zoom_records and isinstance(zoom_records[0], dict):
+            count = float(len(zoom_records))
+            self.ftsc_metrics.update(
+                {
+                    "zoom_applied_fraction": sum(float(item.get("applied", 0.0)) for item in zoom_records) / count,
+                    "zoom_factor_mean": sum(float(item.get("factor", 1.0)) for item in zoom_records) / count,
+                    "zoom_factor_std": max(
+                        sum(float(item.get("factor_sq", 1.0)) for item in zoom_records) / count
+                        - (sum(float(item.get("factor", 1.0)) for item in zoom_records) / count) ** 2,
+                        0.0,
+                    ) ** 0.5,
+                    "zoom_factor_max": max(float(item.get("factor", 1.0)) for item in zoom_records),
+                    "tiny_gt_count": sum(float(item.get("tiny_gt_count", 0.0)) for item in zoom_records),
+                    "zoomed_gt_count": sum(float(item.get("zoomed_gt_count", 0.0)) for item in zoom_records),
+                    "boxes_dropped_by_zoom": sum(float(item.get("boxes_dropped", 0.0)) for item in zoom_records),
+                    "empty_after_zoom_count": sum(float(item.get("empty_after", 0.0)) for item in zoom_records),
+                    "bbox_min_side_before_mean": sum(float(item.get("bbox_min_side_before", 0.0)) for item in zoom_records) / count,
+                    "bbox_min_side_after_mean": sum(float(item.get("bbox_min_side_after", 0.0)) for item in zoom_records) / count,
+                }
+            )
+        if self.ftsc_calibrator is not None:
+            classification_quality = None
+            if "dcfl_dgmm_quality" in self.ftsc_calibrator.evidence_names and fg_mask.any():
+                with torch.no_grad():
+                    positive_classes = target_scores[fg_mask].argmax(-1, keepdim=True)
+                    classification_quality = pred_scores.detach().sigmoid()[fg_mask].gather(
+                        -1, positive_classes
+                    ).squeeze(-1)
+            ftsc_kwargs = {
+                "epoch": self.epoch,
+                "classification_quality": classification_quality,
+                "localization_quality": realized_iou,
+            }
+            if self.ftsc_calibrator.audit_enabled:
+                ftsc_kwargs.update(
+                    {
+                        "audit_target_scores": target_scores,
+                        "audit_stride": flat_stride,
+                        "audit_anchor_index": torch.arange(
+                            fg_mask.shape[1], device=fg_mask.device, dtype=torch.long
+                        ).view(1, -1).expand_as(fg_mask),
+                    }
+                )
+            ftsc_weights = self.ftsc_calibrator(
+                anchor_points * stride_tensor,
+                target_bboxes,
+                target_gt_idx,
+                fg_mask,
+                pred_distri,
+                **ftsc_kwargs,
+            )
+            self.ftsc_metrics.update(self.ftsc_calibrator.last_metrics)
+            target_score_dense = target_scores.sum(-1)
+            realized_iou_dense = torch.zeros_like(target_score_dense, dtype=torch.float32)
+            if realized_iou is not None and fg_mask.any():
+                realized_iou_dense[fg_mask] = realized_iou.float()
+            # These diagnostics deliberately derive from the existing
+            # assignment/prediction tensors; they do not perform another
+            # forward pass and remain valid for any number of Detect levels.
+            # Keep the unclipped distance for the range diagnostic.  The loss
+            # path clips to ``reg_max - 1 - 0.01``; using that clipped tensor
+            # here would make the requested near-limit fraction identically
+            # zero for the threshold ``reg_max - 1.5``.
+            target_ltrb_raw_dense = bbox2dist(anchor_points, target_bboxes_scaled, None).clamp_min(0)
+            target_ltrb_dense = target_ltrb_raw_dense.clamp_max(self.reg_max - 1 - 0.01)
+            dfl_probability = pred_distri.view(pred_distri.shape[0], pred_distri.shape[1], 4, self.reg_max).softmax(-1)
+            dfl_entropy_dense = -(dfl_probability * dfl_probability.clamp_min(1e-9).log()).sum(-1)
+            for level_stride in self.stride.tolist():
+                level_mask = flat_stride == float(level_stride)
+                level_positive = fg_mask & level_mask.unsqueeze(0)
+                label = _level_label(float(level_stride))
+                prefix = f"ftsc_level_{label}"
+                count = int(level_positive.sum().item())
+                self.ftsc_metrics[f"{prefix}_positive_count"] = float(count)
+                self.ftsc_metrics[f"{prefix}_positive_fraction"] = float(count / max(float(fg_mask.sum().item()), 1.0))
+                self.ftsc_metrics[f"{prefix}_target_score_mean"] = float(
+                    target_score_dense[level_positive].mean().item() if count else 0.0
+                )
+                self.ftsc_metrics[f"{prefix}_target_score_mass"] = float(target_score_dense[level_positive].sum().item())
+                self.ftsc_metrics[f"{prefix}_realized_iou_mean"] = float(
+                    realized_iou_dense[level_positive].mean().item() if count else 0.0
+                )
+                self.ftsc_metrics[f"{prefix}_dfl_entropy_mean"] = float(
+                    dfl_entropy_dense[level_positive].mean().item() if count else 0.0
+                )
+                if ftsc_weights is not None:
+                    positive_selector = level_positive[fg_mask]
+                    for weight_name in ("cls", "box", "dfl"):
+                        values = ftsc_weights[weight_name][positive_selector].detach().float()
+                        self.ftsc_metrics[f"{prefix}_ftsc_{weight_name}_weight_mean"] = float(
+                            values.mean().item() if values.numel() else 0.0
+                        )
+                        self.ftsc_metrics[f"{prefix}_ftsc_{weight_name}_weight_std"] = float(
+                            values.std(unbiased=False).item() if values.numel() else 0.0
+                        )
+                target_values = target_ltrb_dense[level_positive]
+                target_values_raw = target_ltrb_raw_dense[level_positive]
+                if target_values.numel():
+                    self.ftsc_metrics[f"{prefix}_target_ltrb_max_bin_mean"] = float(target_values_raw.max(-1).values.mean().item())
+                    self.ftsc_metrics[f"{prefix}_dfl_near_regmax_fraction"] = float(
+                        (target_values_raw >= self.reg_max - 1.5).float().mean().item()
+                    )
+                else:
+                    self.ftsc_metrics[f"{prefix}_target_ltrb_max_bin_mean"] = 0.0
+                    self.ftsc_metrics[f"{prefix}_dfl_near_regmax_fraction"] = 0.0
+                # Keep the compact historical names for downstream scripts.
+                self.ftsc_metrics[f"ftsc_positive_count_{label}"] = float(count)
+                self.ftsc_metrics[f"ftsc_positive_fraction_{label}"] = float(count / max(float(fg_mask.sum().item()), 1.0))
+            if fg_mask.any():
+                positive_scores = target_scores.sum(-1)[fg_mask]
+                positive_boxes = target_bboxes[fg_mask]
+                positive_area = (
+                    (positive_boxes[:, 2] - positive_boxes[:, 0]).clamp_min(0)
+                    * (positive_boxes[:, 3] - positive_boxes[:, 1]).clamp_min(0)
+                )
+                cls_ftsc_weight = ftsc_weights["cls"]
+                self.ftsc_metrics["ftsc_corr_weight_target_score"] = self._ftsc_correlation(
+                    cls_ftsc_weight, positive_scores
+                )
+                self.ftsc_metrics["ftsc_corr_weight_gt_area"] = self._ftsc_correlation(
+                    cls_ftsc_weight, positive_area
+                )
+                if "dcfl_dgmm_quality" in self.ftsc_calibrator.providers:
+                    dcfl_pt = self.ftsc_calibrator.providers["dcfl_dgmm_quality"].last_pt
+                    self.ftsc_metrics["ftsc_dcfl_corr_weight_pt"] = self._ftsc_correlation(
+                        cls_ftsc_weight, dcfl_pt
+                    )
+                batch_ids = torch.arange(batch_size, device=self.device).view(-1, 1).expand_as(fg_mask)[fg_mask]
+                group_ids = batch_ids * fg_mask.shape[1] + target_gt_idx[fg_mask].long()
+                _, group_counts = group_ids.unique(return_counts=True)
+                group_weight_sum = cls_ftsc_weight.new_zeros(batch_size * fg_mask.shape[1]).scatter_add_(
+                    0, group_ids, cls_ftsc_weight
+                )
+                group_count_dense = cls_ftsc_weight.new_zeros(batch_size * fg_mask.shape[1]).scatter_add_(
+                    0, group_ids, torch.ones_like(cls_ftsc_weight)
+                )
+                group_weight_means = group_weight_sum[group_count_dense > 0] / group_count_dense[
+                    group_count_dense > 0
+                ]
+                self.ftsc_metrics["ftsc_mean_positives_per_gt"] = float(group_counts.float().mean().item())
+                self.ftsc_metrics["ftsc_single_positive_gt_fraction"] = float(
+                    (group_counts == 1).float().mean().item()
+                )
+                self.ftsc_metrics["ftsc_per_gt_weight_mean"] = float(group_weight_means.float().mean().item())
+                self.ftsc_metrics["ftsc_per_gt_weight_mean_std"] = float(
+                    group_weight_means.float().std(unbiased=False).item()
+                )
         cls_target_scores = target_scores
         cls_target_scores_sum = target_scores_sum
-        ftsc_weights = None
-        ftsc_calibrator = getattr(self.model.model[-1], "ftsc_calibrator", None)
-        if ftsc_calibrator is not None and fg_mask.any():
-            ftsc_weights = ftsc_calibrator(
-                anchor_points * stride_tensor, target_bboxes, target_gt_idx, fg_mask, pred_distri,
-                epoch=int(getattr(self, "epoch", 0)),
-            )
-        self.ftsc_metrics = dict(getattr(ftsc_calibrator, "last_metrics", {})) if ftsc_calibrator is not None else {}
         assigned_iou = None
-        # Use the same coordinate scale as bbox loss. If target_bboxes has already been divided by stride_tensor,
-        # do not divide again.
-        target_bboxes_scaled = target_bboxes / stride_tensor
+        if ftsc_weights is not None and realized_iou is not None:
+            self.ftsc_metrics["ftsc_corr_weight_realized_iou"] = self._ftsc_correlation(
+                ftsc_weights["cls"], realized_iou
+            )
         loc_target_bboxes, loc_target_scores, loc_fg_mask = self.build_localization_targets(
             anchor_points,
             stride_tensor,
@@ -1603,11 +2010,6 @@ class v8DetectionLoss:
         )
         loc_target_bboxes_scaled = loc_target_bboxes / stride_tensor
         loc_target_scores_sum = max(loc_target_scores.sum(), 1)
-
-        if self.factorized_tal_target:
-            cls_target_scores = self.factorized_tal_cls_targets(
-                target_scores, gt_bboxes, target_gt_idx, fg_mask, n_p2, pred_bboxes, stride_tensor
-            )
 
         # Cls loss with optional class weighting
         if (self.vfl is not None or getattr(self.hyp, "cls_iou_target", False)) and fg_mask.sum():
@@ -1622,40 +2024,46 @@ class v8DetectionLoss:
             ).squeeze(-1).clamp(0)
         # Compute size-aware classification weights
         cls_weights = torch.ones_like(cls_target_scores)
-        if ftsc_weights is not None:
-            dense_ftsc = torch.ones_like(cls_weights[..., 0])
-            dense_ftsc[fg_mask] = ftsc_weights["cls"].to(dtype=dense_ftsc.dtype)
-            cls_weights = cls_weights * torch.where(target_scores > 0, dense_ftsc.unsqueeze(-1), 1.0)
         import os
         variant = os.environ.get("YOLO_VARIANT", "")
         if "small_weight" in variant and fg_mask.sum():
             if "preclip_area" in batch:
                 ori_targets = torch.cat((
-                    batch["batch_idx"].view(-1, 1),
-                    batch["cls"].view(-1, 1),
+                    batch["batch_idx"].view(-1, 1), 
+                    batch["cls"].view(-1, 1), 
                     batch["bboxes"],
                     batch["preclip_area"].view(-1, 1)
                 ), 1)
                 ori_targets = self.preprocess(ori_targets.to(self.device), batch_size, scale_tensor=imgsz[[1, 0, 1, 0]])
                 gt_preclip_area = ori_targets[..., 5]
-
+                
                 for b in range(batch_size):
                     fg_b = fg_mask[b]
                     if fg_b.any():
                         gt_idx = target_gt_idx[b, fg_b]
                         A_g = gt_preclip_area[b, gt_idx]
-
+                        
                         w_g = torch.ones_like(A_g)
                         w_g = torch.where(A_g < 100.0, torch.full_like(w_g, 1.75), w_g)
                         w_g = torch.where((A_g >= 100.0) & (A_g < 400.0), torch.full_like(w_g, 1.50), w_g)
                         w_g = torch.where((A_g >= 400.0) & (A_g < 1000.0), torch.full_like(w_g, 1.15), w_g)
-
+                        
                         alpha_t = min(max(float(getattr(self, "epoch", 0.0)), 0.0) / 5.0, 1.0)
                         w_g = 1.0 + alpha_t * (w_g - 1.0)
-
+                        
                         fg_indices = torch.nonzero(fg_b).squeeze(-1)
                         classes_b = target_scores[b, fg_b].argmax(-1).long()
                         cls_weights[b, fg_indices, classes_b] = w_g
+
+        if ftsc_weights is not None and fg_mask.any():
+            # Only target-class positive BCE/VFL elements are calibrated. Background
+            # anchors and off-class elements at a positive anchor remain at identity.
+            cls_weights = self._apply_ftsc_positive_cls_weights(
+                cls_weights,
+                target_scores,
+                fg_mask,
+                ftsc_weights["cls"],
+            )
 
         if self.vfl is not None:
             if assigned_iou is not None:
@@ -1682,8 +2090,52 @@ class v8DetectionLoss:
             if self.class_weights is not None:
                 bce_loss *= self.class_weights
             loss[1] = bce_loss.sum() / cls_target_scores_sum  # BCE
+        elif self.ghm_cls_loss is not None:
+            # GHM-C is a full dense classification objective, including
+            # negatives. It does not use FTSC's positive-only evidence
+            # weights, but it keeps YOLO's target-score normalization so the
+            # classification-loss scale remains comparable to the BCE control.
+            loss[1] = self.ghm_cls_loss(
+                pred_scores,
+                cls_target_scores.to(dtype),
+                cls_target_scores_sum,
+                self.class_weights,
+            )
         else:
             bce_loss = self.bce(pred_scores, cls_target_scores.to(dtype))  # (bs, num_anchors, nc)
+            if (
+                self.ftsc_calibrator is not None
+                and self.ftsc_calibrator.mal_loss is not None
+                and realized_iou is not None
+            ):
+                positive_target_mask = target_scores > 0
+                mal_quality = realized_iou[target_scores[fg_mask].amax(-1) > 0]
+                bce_loss, positive_mal = self.ftsc_calibrator.mal_loss.replace_dense(
+                    bce_loss,
+                    pred_scores,
+                    positive_target_mask,
+                    mal_quality,
+                )
+                positive_confidence = pred_scores[positive_target_mask].detach().sigmoid()
+                quality = mal_quality.detach().float()
+                self.ftsc_metrics.update(
+                    {
+                        "ftsc_mal_gamma": self.ftsc_calibrator.mal_gamma,
+                        "ftsc_mal_positive_count": float(positive_mal.numel()),
+                        "ftsc_mal_positive_loss_mean": (
+                            float(positive_mal.detach().float().mean().item()) if positive_mal.numel() else 0.0
+                        ),
+                        "ftsc_mal_corr_q_confidence": self._ftsc_correlation(
+                            mal_quality, positive_confidence
+                        ),
+                        "ftsc_mal_q_mean": float(quality.mean().item()) if quality.numel() else 0.0,
+                        "ftsc_mal_q_std": (
+                            float(quality.std(unbiased=False).item()) if quality.numel() else 0.0
+                        ),
+                        "ftsc_mal_q_min": float(quality.min().item()) if quality.numel() else 0.0,
+                        "ftsc_mal_q_max": float(quality.max().item()) if quality.numel() else 0.0,
+                    }
+                )
             bce_loss *= cls_weights
             if self.class_weights is not None:
                 bce_loss *= self.class_weights
@@ -1746,8 +2198,6 @@ class v8DetectionLoss:
                 ftsc_weights["box"] if ftsc_weights is not None else None,
                 ftsc_weights["dfl"] if ftsc_weights is not None else None,
             )
-            if ftsc_weights is not None:
-                loss[1] = loss[1] + ftsc_weights["regularization"]
             if self.bbox_loss.last_p2_conflict is not None:
                 h2, w2 = preds["feats"][0].shape[-2:]
                 self.dbss_assignment_context["p2_dfl_conflict"] = self.bbox_loss.last_p2_conflict[:, :n_p2].reshape(
@@ -1758,6 +2208,14 @@ class v8DetectionLoss:
         loss[0] *= self.hyp.box  # box gain
         loss[1] *= self.hyp.cls  # cls gain
         loss[2] *= self.hyp.dfl  # dfl gain
+        if ftsc_weights is not None:
+            ftsc_regularization = ftsc_weights["regularization"]
+            loss[1] = loss[1] + ftsc_regularization
+            self.ftsc_metrics["ftsc_strength_regularization"] = float(ftsc_regularization.detach().item())
+            if self.ftsc_calibrator.um_enabled:
+                weighted_um = self.ftsc_calibrator.um_lambda * ftsc_weights["um_loss"]
+                loss[2] = loss[2] + weighted_um
+                self.ftsc_metrics["ftsc_um_weighted_loss"] = float(weighted_um.detach().item())
         if self.boundary_loss is not None:
             # EXPERIMENTAL: add feature-space boundary separation only during training loss computation.
             loss[3] = self.boundary_loss(preds["feats"], gt_bboxes, mask_gt, self.stride) * self.boundary_gain
@@ -1954,11 +2412,11 @@ class v8DetectionLoss:
         total_iou_main = 0.0
         total_iou_aux = 0.0
         total_iou_count = 0
-
+        
         if self.psd_enabled:
             # Create auxiliary feature view
             p2 = preds["feats"][0]
-
+            
             # Border-safe local ring mean (excluding center)
             ones = torch.ones_like(p2)
             weight = torch.ones((p2.shape[1], 1, 3, 3), device=self.device, dtype=p2.dtype)
@@ -1966,9 +2424,9 @@ class v8DetectionLoss:
             count_val = F.conv2d(ones, weight=weight, padding=1, groups=p2.shape[1])
             local_mean = (sum_val - p2) / (count_val - 1.0).clamp_min(1.0)
             local_mean = local_mean.detach()
-
+            
             p2_aux = p2 * (1 - drop_mask) + local_mean * drop_mask
-
+            
             # Temporary BatchNorm settings to prevent running stats updates
             bn_states = []
             for m_sub in self.detect_head.cv2[0].modules():
@@ -1982,16 +2440,16 @@ class v8DetectionLoss:
                 for m_sub, track_stats, training in bn_states:
                     m_sub.track_running_stats = track_stats
                     m_sub.train(training)
-
+            
             # Flatten and decode
             aux_logits = aux_logits_map.permute(0, 2, 3, 1).reshape(batch_size, n_p2, -1)
             aux_bboxes = self.bbox_decode(
-                anchor_points[:n_p2],
-                aux_logits,
-                pred_residual[:, :n_p2] if pred_residual is not None else None,
+                anchor_points[:n_p2], 
+                aux_logits, 
+                pred_residual[:, :n_p2] if pred_residual is not None else None, 
                 stride_tensor[:n_p2] if stride_tensor is not None else None
             )
-
+            
             # Calculate loss per GT on alternative supports
             if aux_fg_mask.any():
                 p2_fg = fg_mask[:, :n_p2]
@@ -2002,37 +2460,37 @@ class v8DetectionLoss:
                         p_g_alt = aux_fg_mask[b] & p2_fg[b] & (p2_gt_idx[b] == g)
                         if not p_g_alt.any():
                             continue
-
+                        
                         pred_box_alt = aux_bboxes[b, p_g_alt]
                         target_box_alt = target_bboxes_scaled[b, :n_p2][p_g_alt]
-
+                        
                         # CIoU
                         iou_aux = bbox_iou(pred_box_alt, target_box_alt, xywh=False, CIoU=True)
                         loss_iou = 1.0 - iou_aux.squeeze(-1)
-
+                        
                         # DFL loss
                         target_ltrb_alt = bbox2dist(anchor_points[:n_p2][p_g_alt], target_box_alt, self.bbox_loss.dfl_loss.reg_max - 1)
                         pred_dist_alt = aux_logits[b, p_g_alt].view(-1, 4, self.bbox_loss.dfl_loss.reg_max)
                         loss_dfl = self.bbox_loss.dfl_loss(pred_dist_alt.flatten(0, 1), target_ltrb_alt)
                         loss_dfl = loss_dfl.squeeze(-1)
-
+                        
                         gt_support_losses = loss_iou + loss_dfl
                         gt_loss = gt_support_losses.mean()
                         psd_loss = psd_loss + gt_loss
                         num_gt_losses += 1
-
+                        
                         with torch.no_grad():
                             main_box_alt = pred_bboxes[b, :n_p2][p_g_alt]
                             iou_main = bbox_iou(main_box_alt, target_box_alt, xywh=False, CIoU=True)
                             total_iou_main += float(iou_main.sum().item())
                             total_iou_aux += float(iou_aux.sum().item())
                             total_iou_count += int(iou_aux.numel())
-
+                            
                 if num_gt_losses > 0:
                     psd_loss = psd_loss / num_gt_losses
                 else:
                     psd_loss = psd_loss * 0.0
-
+            
             delta_drop = (total_iou_main - total_iou_aux) / max(total_iou_count, 1)
             self.psd_metrics = {
                 "psd_eligible_gt": total_eligible_gt,
@@ -2087,6 +2545,35 @@ class v8DetectionLoss:
                 assigned_iou, pred_bboxes, target_bboxes_scaled, target_gt_idx, fg_mask, mask_gt
             )
             loss[dgfe_idx] = self._dgfe_spatial_loss(preds, gt_bboxes, mask_gt, imgsz, q_by_gt) * self._dgfe_spatial_gain()
+            dgfe_idx += 1
+        if self.p2_detail_rec_gain > 0:
+            loss[dgfe_idx] = self._p2_detail_reconstruction_loss(preds) * self.p2_detail_rec_gain
+            self.p2_detail_metrics["p2_detail_applied_loss"] = float(loss[dgfe_idx].detach().item())
+        self.localization_distill_metrics = {}
+        if self.localization_distill_enabled:
+            teacher = self.localization_distill_teacher
+            base_dfl_loss = loss[2].detach()
+            with torch.no_grad():
+                teacher_output = teacher(batch["img"])
+                teacher_preds = teacher_output[1] if isinstance(teacher_output, tuple) else teacher_output
+                teacher_logits = teacher_preds["boxes"].permute(0, 2, 1).contiguous()
+            if teacher_logits.shape != pred_distri.shape:
+                raise ValueError(
+                    "Localization Distillation requires teacher/student DFL logits with identical shape; "
+                    f"got {tuple(teacher_logits.shape)} vs {tuple(pred_distri.shape)}"
+                )
+            weighted_ld_loss = localization_distillation_loss(
+                pred_distri, teacher_logits, fg_mask, self.localization_distill_lambda
+            )
+            ld_loss = weighted_ld_loss / max(self.localization_distill_lambda, 1e-12)
+            loss[2] = loss[2] + weighted_ld_loss
+            self.localization_distill_metrics = {
+                "ld_loss": float(ld_loss.detach().item()),
+                "ld_base_dfl_loss": float(base_dfl_loss.item()),
+                "ld_teacher_student_divergence": float(ld_loss.detach().item()),
+                "ld_active_positive_count": float(fg_mask.sum().item()),
+                "ld_lambda": self.localization_distill_lambda,
+            }
         return (
             (fg_mask, target_gt_idx, target_bboxes, anchor_points, stride_tensor),
             loss,
@@ -2111,22 +2598,22 @@ class v8DetectionLoss:
         """Calculate detection loss using assigned targets."""
         batch_size = preds["boxes"].shape[0]
         loss, loss_detach = self.get_assigned_targets_and_loss(preds, batch)[1:]
-
+        
         # Calculate tiny-GT restraint loss for P1DRR modules
         restraint_loss = torch.tensor(0.0, device=self.device)
         drr_modules = [m for m in self.model.modules() if m.__class__.__name__ == "P1DRR"]
-
+        
         if len(drr_modules) > 0 and "bboxes" in batch:
             H_img, W_img = batch["img"].shape[2:]
-
+            
             for m in drr_modules:
                 if m.gate_tensor is not None:
                     G = m.gate_tensor  # (B, 1, H, W)
                     B, _, H, W = G.shape
-
+                    
                     # Create binary target mask for tiny objects (area < 400 px^2)
                     M_gt = torch.zeros((B, 1, H, W), device=self.device, dtype=torch.float32)
-
+                    
                     if len(batch["bboxes"]) > 0:
                         for b in range(B):
                             img_boxes = batch["bboxes"][batch["batch_idx"] == b]
@@ -2135,37 +2622,37 @@ class v8DetectionLoss:
                                 w_px = w * W_img
                                 h_px = h * H_img
                                 area = w_px * h_px
-
+                                
                                 if 0.0 < area < 400.0:
                                     # Convert xywh to xyxy
                                     x1 = xc - w / 2.0
                                     y1 = yc - h / 2.0
                                     x2 = xc + w / 2.0
                                     y2 = yc + h / 2.0
-
+                                    
                                     # Map to grid coordinates
                                     gx1 = int(torch.clamp(x1 * W, min=0.0, max=W - 1).item())
                                     gy1 = int(torch.clamp(y1 * H, min=0.0, max=H - 1).item())
                                     gx2 = int(torch.clamp(x2 * W, min=0.0, max=W - 1).item())
                                     gy2 = int(torch.clamp(y2 * H, min=0.0, max=H - 1).item())
-
+                                    
                                     # Dilate by 1 cell
                                     gx1_ex = max(0, gx1 - 1)
                                     gy1_ex = max(0, gy1 - 1)
                                     gx2_ex = min(W - 1, gx2 + 1)
                                     gy2_ex = min(H - 1, gy2 + 1)
-
+                                    
                                     M_gt[b, 0, gy1_ex:gy2_ex+1, gx1_ex:gx2_ex+1] = 1.0
-
+                                    
                     outside_mask = 1.0 - M_gt
                     loss_val = torch.sum(outside_mask * G) / (torch.sum(outside_mask) + 1e-6)
                     restraint_loss = restraint_loss + loss_val
-
+            
             # Determine current training epoch for restraint warm-up
             epoch = 0
             if hasattr(self.model, "trainer") and self.model.trainer is not None:
                 epoch = getattr(self.model.trainer, "epoch", 0)
-
+            
             # lambda_r warmup: 0 for epoch < 3, then ramp up to 0.01 at epoch 6
             if epoch < 3:
                 lambda_r = 0.0
@@ -2173,12 +2660,12 @@ class v8DetectionLoss:
                 lambda_r = 0.01 * (epoch - 3) / 3.0
             else:
                 lambda_r = 0.01
-
+                
             if restraint_loss > 0 and lambda_r > 0:
                 loss[1] = loss[1] + lambda_r * restraint_loss
                 loss_detach = loss_detach.clone()
                 loss_detach[1] = loss_detach[1] + lambda_r * restraint_loss.item()
-
+                
         return loss * batch_size, loss_detach
 
 
@@ -2855,8 +3342,11 @@ class E2EDetectLoss:
 
     def __init__(self, model: torch.nn.Module):
         """Initialize E2EDetectLoss with one-to-many and one-to-one detection losses using the provided model."""
-        self.one2many = v8DetectionLoss(model, tal_topk=10)
-        self.one2one = v8DetectionLoss(model, tal_topk=1)
+        # FTSC is a post-TAL calibration for YOLOv10's native one-to-many
+        # branch only.  Applying it to both branches changes the dual-
+        # assignment objective and duplicates its strength regularization.
+        self.one2many = v8DetectionLoss(model, tal_topk=10, enable_ftsc=True)
+        self.one2one = v8DetectionLoss(model, tal_topk=1, enable_ftsc=False)
 
     def __call__(self, preds: Any, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
         """Calculate the sum of the loss for box, cls and dfl multiplied by batch size."""
@@ -2871,10 +3361,19 @@ class E2EDetectLoss:
 class E2ELoss:
     """Criterion class for computing training losses for end-to-end detection."""
 
-    def __init__(self, model: torch.nn.Module, loss_fn=v8DetectionLoss):
+    def __init__(
+        self,
+        model: torch.nn.Module,
+        loss_fn=v8DetectionLoss,
+        one2many_loss_kwargs: dict[str, Any] | None = None,
+        one2one_loss_kwargs: dict[str, Any] | None = None,
+    ):
         """Initialize E2ELoss with one-to-many and one-to-one detection losses using the provided model."""
-        self.one2many = loss_fn(model, tal_topk=10)
-        self.one2one = loss_fn(model, tal_topk=7, tal_topk2=1)
+        # Empty kwargs retain the historical behavior for every existing E2E
+        # consumer (OBB, pose, segmentation, prompt heads).  YOLOv10 opts in
+        # below to FTSC on its one-to-many branch only.
+        self.one2many = loss_fn(model, tal_topk=10, **(one2many_loss_kwargs or {}))
+        self.one2one = loss_fn(model, tal_topk=7, tal_topk2=1, **(one2one_loss_kwargs or {}))
         self.updates = 0
         self.total = 1.0
         # init gain
@@ -2884,13 +3383,46 @@ class E2ELoss:
         # final gain
         self.final_o2m = 0.1
 
+    @property
+    def epoch(self) -> int:
+        """Expose the trainer epoch and keep nested criteria synchronized."""
+        return int(getattr(self.one2many, "epoch", 0))
+
+    @epoch.setter
+    def epoch(self, value: int) -> None:
+        if hasattr(self.one2many, "epoch"):
+            self.one2many.epoch = value
+        if hasattr(self.one2one, "epoch"):
+            self.one2one.epoch = value
+
+    @property
+    def ftsc_metrics(self) -> dict[str, float]:
+        """Surface only the one-to-many FTSC diagnostics to DetectionModel."""
+        return getattr(self.one2many, "ftsc_metrics", {})
+
+    @property
+    def localization_distill_metrics(self) -> dict[str, float]:
+        return getattr(self.one2many, "localization_distill_metrics", {})
+
+    @property
+    def positive_confidence_rescue_metrics(self) -> dict[str, float]:
+        return getattr(self.one2many, "positive_confidence_rescue_metrics", {})
+
+    @property
+    def consensus_metrics(self) -> dict[str, float]:
+        return getattr(self.one2many, "consensus_metrics", {})
+
+    @property
+    def psd_metrics(self) -> dict[str, float]:
+        return getattr(self.one2many, "psd_metrics", {})
+
     def __call__(self, preds: Any, batch: dict[str, torch.Tensor]) -> tuple[torch.Tensor, torch.Tensor]:
         """Calculate the sum of the loss for box, cls and dfl multiplied by batch size."""
         preds = self.one2many.parse_output(preds)
         one2many, one2one = preds["one2many"], preds["one2one"]
         loss_one2many = self.one2many.loss(one2many, batch)
         loss_one2one = self.one2one.loss(one2one, batch)
-        self.dbss_assignment_context = self.one2many.dbss_assignment_context
+        self.dbss_assignment_context = getattr(self.one2many, "dbss_assignment_context", {})
         return loss_one2many[0] * self.o2m + loss_one2one[0] * self.o2o, loss_one2one[1]
 
     def update(self) -> None:

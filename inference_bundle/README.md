@@ -1,15 +1,22 @@
-# Inference benchmark source
+# Inference API and dashboard
 
-This directory contains the source scripts for the seed-42 Jetson benchmark.
-The benchmark's primary latency/FPS is **model inference only**, taken from
-Ultralytics `result.speed["inference"]`; it excludes preprocessing,
-postprocessing/NMS, file I/O, and model loading. Warmup calls are discarded.
-End-to-end `model.predict()` latency is recorded separately for reference.
+This bundle contains the report-facing workstation FastAPI gateway, browser
+dashboard, dataset router, automatic tiling, and Jetson proxy service.
 
-The scripts intentionally do not include checkpoints, datasets, exported
-ONNX/TensorRT engines, or benchmark outputs. Those artifacts must be prepared
-separately using the manifest and data layout expected by the runner. The
-`code/ultralytics` link points to this repository's Ultralytics source tree.
+Checkpoints, datasets, manifests, calibration data, exported engines,
+credentials, and benchmark outputs stay external. The service imports the
+canonical detector implementation from `models_related/ultralytics`.
 
-Run the matrix scripts from a prepared benchmark bundle, not directly from a
-fresh source checkout without the required data/checkpoint artifacts.
+The bundle also includes the SRM-aware custom Ultralytics runtime,
+checkpoint-compatibility shim, export/evaluation helpers under `code/`, and
+Jetson benchmark runners under `jetson/`. These tools use the same SRM modules
+and YAMLs as the training submission.
+
+Run the workstation gateway from the submission root:
+
+```bash
+python -m uvicorn --app-dir inference_bundle app:app --host 127.0.0.1 --port 8501
+```
+
+Jetson deployment is documented in `jetson_api/README.md`; it synchronizes
+`models_related/ultralytics` into the Jetson service's `custom_code/ultralytics`.

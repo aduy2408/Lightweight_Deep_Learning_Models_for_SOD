@@ -111,11 +111,8 @@ class RGBColorAugment(nn.Module):
         if image.ndim != 4 or image.shape[1] != 3:
             raise ValueError(f"RGBColorAugment expects [B,3,H,W], got {tuple(image.shape)}")
         red, green, blue = image.unbind(dim=1)
-        # Equivalent RGB extrema using elementwise ops rather than channel-axis
-        # ReduceMax/ReduceMin. On Jetson TensorRT 10.3 the FP32 reduction tactic
-        # for these 3-channel tensors can dominate the entire engine latency.
-        maximum = torch.maximum(torch.maximum(red, green), blue)
-        minimum = torch.minimum(torch.minimum(red, green), blue)
+        maximum = image.max(dim=1).values
+        minimum = image.min(dim=1).values
         cues = [image]
         if self.append_saturation:
             saturation = torch.where(maximum > 0, (maximum - minimum) / maximum.clamp_min(torch.finfo(image.dtype).eps), torch.zeros_like(maximum))

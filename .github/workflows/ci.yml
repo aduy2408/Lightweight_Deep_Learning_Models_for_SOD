@@ -1,0 +1,45 @@
+name: Static and orchestration CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  static-smoke:
+    name: static-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Compile project-owned Python
+        run: |
+          python -m compileall -q \
+            train \
+            evaluate \
+            inference \
+            augmentation \
+            utils \
+            misc \
+            inference_bundle \
+            evaluate/jetson \
+            models_related/ultralytics
+
+      - name: Check shell entrypoints
+        run: |
+          bash -n scripts/run_marimo_workflow.sh
+          bash -n scripts/run_jetson_workflow.sh
+          bash -n inference_bundle/build_image.sh
+          bash -n inference_bundle/jetson_api/deploy_to_jetson.sh
+          bash -n inference_bundle/jetson_api/setup_api_environment.sh
+          bash -n inference_bundle/jetson_api/start_backend.sh

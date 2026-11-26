@@ -5,6 +5,7 @@ from __future__ import annotations
 from io import BytesIO
 from pathlib import Path
 
+from checkpoint_compat import patch_legacy_modules
 import numpy as np
 from PIL import Image, ImageDraw, ImageOps
 
@@ -12,7 +13,9 @@ from PIL import Image, ImageDraw, ImageOps
 def load_model(path: Path):
     from ultralytics import YOLO
 
-    return YOLO(str(path))
+    model = YOLO(str(path))
+    patch_legacy_modules(model)
+    return model
 
 
 def tile_positions(length: int, tile: int, stride: int) -> list[int]:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import types
 from pathlib import Path
 
@@ -122,10 +121,7 @@ def modelopt_quantize_onnx(
 
     # Require modelopt >= 0.44: older releases import onnx.mapping which was removed in onnx >= 1.18 and crash
     check_requirements("nvidia-modelopt[onnx]>=0.44")
-    # Import the ONNX package itself.  Importing the sibling Ultralytics module
-    # ``ultralytics.utils.export.onnx`` here shadows it and fails at ``onnx.load``
-    # on TensorRT FP16/INT8 exports.
-    import onnx
+    import ultralytics.utils.export.onnx as onnx
 
     input_name = onnx.load(onnx_file, load_external_data=False).graph.input[0].name
     if int8:
@@ -236,42 +232,6 @@ def onnx2engine(
     # Engine builder
     builder = trt.Builder(logger)
     config = builder.create_builder_config()
-    # TensorRT enables TF32 by default on supported GPUs, including when the
-    # exported engine is labelled FP32. TF32 rounds FP32 multiplicands to a
-    # shorter mantissa and can change detection scores/boxes on small objects.
-    # Keep the declared FP32 and mixed-FP16 modes numerically explicit so they
-    # can be compared with PyTorch/ONNX without a hidden TF32 path.
-    if hasattr(trt.BuilderFlag, "TF32") and hasattr(config, "clear_flag"):
-        config.clear_flag(trt.BuilderFlag.TF32)
-        LOGGER.info(f"{prefix} disabling TensorRT TF32 for precision parity")
-    # Optional persistent tactic timing cache. This is deliberately opt-in so
-    # normal exports retain their existing behavior. Reusing it across models
-    # with compatible layers can avoid repeating TensorRT's expensive tactic
-    # profiling on Jetson.
-    timing_cache_path = os.environ.get("ULTRALYTICS_TRT_TIMING_CACHE")
-    cache_path = None
-    timing_cache = None
-    if timing_cache_path and hasattr(config, "create_timing_cache") and hasattr(config, "set_timing_cache"):
-        cache_path = Path(timing_cache_path).expanduser()
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        cache_blob = cache_path.read_bytes() if cache_path.is_file() else b""
-        try:
-            timing_cache = config.create_timing_cache(cache_blob)
-            accepted = config.set_timing_cache(timing_cache, True)
-            if accepted is False:
-                raise RuntimeError("TensorRT rejected the timing cache")
-            LOGGER.info(
-                f"TensorRT persistent timing cache enabled: {cache_path} "
-                f"({len(cache_blob)} bytes loaded)"
-            )
-        except Exception as exc:
-            LOGGER.warning(f"Could not load TensorRT timing cache {cache_path}: {exc}")
-            timing_cache_path = None
-            cache_path = None
-            timing_cache = None
-    elif timing_cache_path:
-        LOGGER.warning("TensorRT config does not expose timing-cache APIs; persistent cache disabled")
-        timing_cache_path = None
     workspace_bytes = int((workspace or 0) * (1 << 30))
     trt_major = int(trt.__version__.split(".", 1)[0])
     # TensorRT >= 10 builds via build_serialized_network and uses the tensor (non-binding) API
@@ -434,16 +394,4 @@ def onnx2engine(
                 t.write(len(meta).to_bytes(4, byteorder="little", signed=True))
                 t.write(meta.encode())
             t.write(engine.serialize())
-    if timing_cache_path and cache_path is not None and timing_cache is not None:
-        try:
-            serialized_cache = bytes(timing_cache.serialize())
-            temporary_cache = cache_path.with_name(cache_path.name + ".tmp")
-            temporary_cache.write_bytes(serialized_cache)
-            temporary_cache.replace(cache_path)
-            LOGGER.info(
-                f"Saved TensorRT persistent timing cache: {cache_path} "
-                f"({len(serialized_cache)} bytes)"
-            )
-        except Exception as exc:
-            LOGGER.warning(f"Could not save TensorRT timing cache {cache_path}: {exc}")
     return str(output_file)

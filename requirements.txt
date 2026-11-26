@@ -1,15 +1,30 @@
-numpy>=1.23.0
-matplotlib>=3.3.0
-opencv-python-headless>=4.6.0
-pillow>=7.1.2
-pyyaml>=5.3.1
-requests>=2.23.0
-scipy>=1.4.1
-# torch/torchvision are installed explicitly from the CUDA 13.0 PyTorch index
-# by the notebook before this file, preventing pip from selecting CPU wheels.
-psutil>=5.8.0
-polars>=0.20.0
-nvidia-ml-py>=12.0.0
+# Runtime target: Python 3.11 with CUDA 12.1.
+# Python and system CUDA are provisioned outside pip. The PyTorch wheel source
+# below selects the CUDA 12.1 builds used by the inference Dockerfile.
+--extra-index-url https://download.pytorch.org/whl/cu121
+torch==2.5.1+cu121
+torchvision==0.20.1+cu121
+
+# Remaining packages match the existing ml2-compatible repository environment.
+# Do not install pip ultralytics: the submission uses models_related/ultralytics.
+numpy>=1.26,<3
+opencv-python-headless>=4.10,<5
+Pillow>=10,<12
+scipy>=1.11,<2
+pandas>=2
+PyYAML>=6
+fastapi>=0.115,<1
+httpx>=0.27,<1
+uvicorn[standard]>=0.30,<1
+python-multipart>=0.0.9
+huggingface_hub>=0.24,<2
+matplotlib>=3.8
+requests>=2.31
+psutil>=5.9
+polars>=0.20
+nvidia-ml-py>=12
 ultralytics-thop>=2.0.18
-pandas>=2.0
-huggingface_hub>=0.24
+pycocotools>=2.0.7
+onnx==1.16.2
+onnxruntime-gpu==1.23.2
+protobuf==4.25.8

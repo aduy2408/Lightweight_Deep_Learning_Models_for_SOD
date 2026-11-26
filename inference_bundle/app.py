@@ -13,18 +13,17 @@ from functools import lru_cache
 from pathlib import Path
 
 import torch
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from PIL import Image, UnidentifiedImageError
 
 
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
-_default_source_dir = APP_DIR.parent / "Levir_ship_training_YOLO"
-if not _default_source_dir.is_dir():
-    _default_source_dir = APP_DIR.parent
-SOURCE_DIR = Path(os.environ.get("CUSTOM_CODE_ROOT", _default_source_dir))
+source_root = Path(os.environ.get("CUSTOM_CODE_ROOT", APP_DIR.parent)).resolve()
+local_code = source_root / "models_related" / "ultralytics"
+SOURCE_DIR = local_code if local_code.is_dir() else source_root
 sys.path.insert(0, str(SOURCE_DIR))
 
 MODEL_ROOT = Path(os.environ.get("MODEL_ROOT", APP_DIR / "checkpoints")).resolve()
@@ -46,6 +45,7 @@ from catalog import load_recommended  # noqa: E402
 from inference import annotate, png_bytes  # noqa: E402
 from dataset_router import DatasetRouter  # noqa: E402
 from worker import InferenceWorker  # noqa: E402
+from request_guard import RequestGuard  # noqa: E402
 
 
 ENTRIES = load_recommended(MODEL_ROOT, APP_DIR / "recommended_models.json")
@@ -80,6 +80,26 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(title="Inference Studio API", version="1.0.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+INFERENCE_GUARD = RequestGuard(max_requests=10, window_seconds=60.0, max_inflight=2)
+
+
+@app.middleware("http")
+async def inference_admission(request: Request, call_next):
+    if request.url.path not in {"/api/infer", "/api/infer_image"}:
+        return await call_next(request)
+    client_id = request.client.host if request.client else "unknown"
+    allowed, retry_after = INFERENCE_GUARD.acquire(client_id)
+    if not allowed:
+        return JSONResponse(
+            status_code=429,
+            content={"detail": "Inference request limit reached."},
+            headers={"Retry-After": str(max(1, int(retry_after)))},
+        )
+    try:
+        return await call_next(request)
+    finally:
+        INFERENCE_GUARD.release()
 
 
 @app.get("/", include_in_schema=False)
@@ -206,6 +226,7 @@ async def route_dataset(image_file: UploadFile = File(...)) -> dict:
 
 
 @app.post("/api/infer")
+@app.post("/api/infer_image")
 async def infer(
     image_file: UploadFile = File(...),
     dataset: str = Form(...),

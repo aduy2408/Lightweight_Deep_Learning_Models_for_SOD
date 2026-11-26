@@ -287,6 +287,118 @@ class TaskAlignedAssigner(nn.Module):
         return target_labels, target_bboxes, target_scores
 
     def select_candidates_in_gts(self, xy_centers, gt_bboxes, mask_gt, eps=1e-9):
+        """Return anchors whose centers lie inside each horizontal GT box.
+
+        This is part of the base TAL contract.  Keeping it on the base class
+        is required for the standard assigner used by the N0/H0 controls; it
+        was accidentally defined only on the optional support-aware subclass.
+        """
+        gt_bboxes_xywh = xyxy2xywh(gt_bboxes)
+        wh_mask = gt_bboxes_xywh[..., 2:] < self.stride[0]
+        gt_bboxes_xywh[..., 2:] = torch.where(
+            (wh_mask * mask_gt).bool(),
+            torch.tensor(self.stride_val, dtype=gt_bboxes_xywh.dtype, device=gt_bboxes_xywh.device),
+            gt_bboxes_xywh[..., 2:],
+        )
+        gt_bboxes = xywh2xyxy(gt_bboxes_xywh)
+        n_anchors = xy_centers.shape[0]
+        bs, n_boxes, _ = gt_bboxes.shape
+        lt, rb = gt_bboxes.view(-1, 1, 4).chunk(2, 2)
+        bbox_deltas = torch.cat((xy_centers[None] - lt, rb - xy_centers[None]), dim=2)
+        bbox_deltas = bbox_deltas.view(bs, n_boxes, n_anchors, -1)
+        return bbox_deltas.amin(3).gt_(eps)
+
+    def select_highest_overlaps(self, mask_pos, overlaps, n_max_boxes, align_metric):
+        """Resolve anchors assigned to multiple GTs using maximum overlap."""
+        fg_mask = mask_pos.sum(-2)
+        if fg_mask.max() > 1:
+            mask_multi_gts = (fg_mask.unsqueeze(1) > 1).expand(-1, n_max_boxes, -1)
+            max_overlaps_idx = overlaps.argmax(1)
+            is_max_overlaps = torch.zeros(mask_pos.shape, dtype=mask_pos.dtype, device=mask_pos.device)
+            is_max_overlaps.scatter_(1, max_overlaps_idx.unsqueeze(1), 1)
+            mask_pos = torch.where(mask_multi_gts, is_max_overlaps, mask_pos).float()
+            fg_mask = mask_pos.sum(-2)
+        if self.topk2 != self.topk:
+            align_metric = align_metric * mask_pos
+            max_overlaps_idx = torch.topk(align_metric, self.topk2, dim=-1, largest=True).indices
+            topk_idx = torch.zeros(mask_pos.shape, dtype=mask_pos.dtype, device=mask_pos.device)
+            topk_idx.scatter_(-1, max_overlaps_idx, 1.0)
+            mask_pos *= topk_idx
+            fg_mask = mask_pos.sum(-2)
+        target_gt_idx = mask_pos.argmax(-2)
+        return target_gt_idx, fg_mask, mask_pos
+
+
+class SupportAwareTaskAlignedAssigner(TaskAlignedAssigner):
+    """Keep useful, feasible TAL supports instead of maximizing raw count.
+
+    The standard TAL pass remains the candidate generator and conflict
+    resolver. This adapter only filters its assigned positives per GT by the
+    realized posterior target score, so every retained point is still inside
+    the standard geometric feasible set and produces a valid DFL target.
+    """
+
+    def __init__(self, *args, support_topk: int = 5, **kwargs):
+        super().__init__(*args, **kwargs)
+        if support_topk < 1:
+            raise ValueError("support_topk must be positive")
+        self.support_topk = int(support_topk)
+        self.last_metrics: dict[str, float] = {}
+
+    @torch.no_grad()
+    def forward(self, pd_scores, pd_bboxes, anc_points, gt_labels, gt_bboxes, mask_gt):
+        result = super().forward(pd_scores, pd_bboxes, anc_points, gt_labels, gt_bboxes, mask_gt)
+        target_labels, target_bboxes, target_scores, fg_mask, target_gt_idx = result
+        if gt_bboxes.shape[1] == 0:
+            self.last_metrics = {}
+            return result
+
+        keep = fg_mask.clone()
+        total_gt = int(mask_gt.sum().item())
+        zero_before = 0
+        dropped = 0
+        quality_mass, effective_count, positive_counts = [], [], []
+        for batch_index in range(gt_bboxes.shape[0]):
+            for gt_index in range(gt_bboxes.shape[1]):
+                if not bool(mask_gt[batch_index, gt_index, 0]):
+                    continue
+                assigned = torch.where(fg_mask[batch_index] & (target_gt_idx[batch_index] == gt_index))[0]
+                if assigned.numel() == 0:
+                    zero_before += 1
+                    continue
+                gt_class = int(gt_labels[batch_index, gt_index, 0].item())
+                scores = target_scores[batch_index, assigned, gt_class]
+                positive_counts.append(int(assigned.numel()))
+                mass = scores.clamp_min(0)
+                quality_mass.append(float(mass.sum().item()))
+                effective_count.append(float(mass.sum().square().div(mass.square().sum().clamp_min(self.eps)).item()))
+                if assigned.numel() > self.support_topk:
+                    selected = assigned[torch.topk(scores, self.support_topk, largest=True, sorted=False).indices]
+                    keep[batch_index, assigned] = False
+                    keep[batch_index, selected] = True  # retain the best support; at least one survives
+                    dropped += int(assigned.numel() - selected.numel())
+
+        target_scores = target_scores * keep.unsqueeze(-1).to(target_scores.dtype)
+        target_bboxes = target_bboxes.clone()
+        target_bboxes[~keep] = 0
+        target_labels = target_labels.clone()
+        target_labels[~keep] = self.num_classes
+        target_gt_idx = target_gt_idx.clone()
+        target_gt_idx[~keep] = 0
+        self.last_metrics = {
+            "support_gt_count": float(total_gt),
+            "support_zero_positive_fraction": zero_before / max(total_gt, 1),
+            "support_single_positive_fraction": float(sum(value == 1 for value in positive_counts)) / max(total_gt, 1),
+            "support_mean_positives_per_gt": sum(positive_counts) / max(len(positive_counts), 1),
+            "support_mean_target_quality_mass": sum(quality_mass) / max(len(quality_mass), 1),
+            "support_mean_effective_target_count": sum(effective_count) / max(len(effective_count), 1),
+            "support_candidates_dropped": float(dropped),
+            "support_conflict_count": 0.0,  # standard TAL already resolved conflicts before this filter
+            "support_gt_starvation_count": 0.0,
+        }
+        return target_labels, target_bboxes, target_scores, keep, target_gt_idx
+
+    def select_candidates_in_gts(self, xy_centers, gt_bboxes, mask_gt, eps=1e-9):
         """Select positive anchor centers within ground truth bounding boxes.
 
         Args:

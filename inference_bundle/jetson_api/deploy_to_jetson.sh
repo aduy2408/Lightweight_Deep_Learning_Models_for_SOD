@@ -3,14 +3,16 @@ set -euo pipefail
 
 JETSON_HOST="${JETSON_HOST:-ait01@192.168.55.1}"
 SERVICE_ROOT="${JETSON_INFERENCE_ROOT:-/home/ait01/jetson_inference_service}"
+JETSON_HEALTH_URL="${JETSON_HEALTH_URL:-http://${JETSON_HOST#*@}:8765/api/health}"
 PACKAGE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "$PACKAGE_ROOT/../.." && pwd)"
 
 command -v rsync >/dev/null || { echo "rsync is required on the workstation" >&2; exit 1; }
 command -v ssh >/dev/null || { echo "ssh is required on the workstation" >&2; exit 1; }
 
 ssh "$JETSON_HOST" "mkdir -p '$SERVICE_ROOT/code' '$SERVICE_ROOT/custom_code/ultralytics'"
 rsync -a "$PACKAGE_ROOT/code/" "$JETSON_HOST:$SERVICE_ROOT/code/"
-rsync -a "$PACKAGE_ROOT/custom_code/ultralytics/" "$JETSON_HOST:$SERVICE_ROOT/custom_code/ultralytics/"
+rsync -a "$PROJECT_ROOT/models_related/ultralytics/" "$JETSON_HOST:$SERVICE_ROOT/custom_code/ultralytics/"
 rsync -a "$PACKAGE_ROOT/Logo_Trường_Đại_học_FPT.svg.webp" "$JETSON_HOST:$SERVICE_ROOT/"
 rsync -a "$PACKAGE_ROOT/start_backend.sh" "$PACKAGE_ROOT/setup_api_environment.sh" "$JETSON_HOST:$SERVICE_ROOT/"
 
@@ -32,7 +34,7 @@ tmux new-session -d -s inference-api "cd '$SERVICE_ROOT' && bash start_backend.s
 REMOTE
 
 for attempt in $(seq 1 20); do
-  if curl -fsS "http://192.168.55.1:8765/api/health"; then
+  if curl -fsS "$JETSON_HEALTH_URL"; then
     printf '\nJetson inference API is healthy.\n'
     exit 0
   fi

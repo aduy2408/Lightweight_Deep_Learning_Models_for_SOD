@@ -50,10 +50,10 @@ __all__ = (
     "C2fNAT",
     "C2fPSA",
     "EnSimAM",
-    "MS_Scharr_EnSimAM",
     "EnSimAMEdgeRepC2f",
     "FeatureDGFE",
     "GCTS",
+    "MaskedP2DetailReconstruction",
     "C3CBAM",
     "C3Ghost",
     "C3k2",
@@ -61,10 +61,12 @@ __all__ = (
     "CBFuse",
     "CBLinear",
     "ContrastiveHead",
+    "DeformableHeadConv",
     "GhostBottleneck",
     "HGBlock",
     "HGStem",
     "ImagePoolingAttn",
+    "IRDCB",
     "FullSelfAttention",
     "GlobalChannelContextCalibration",
     "KVCompressedAttention",
@@ -73,6 +75,8 @@ __all__ = (
     "KVCompressedTransformerEncoder",
     "M3NATFuse",
     "Proto",
+    "LDown",
+    "P2LocalToP3",
     "RegionRoutingAttentionLite",
     "TopKAdaptiveGroupKVAttention",
     "TopKGlobalGroupKVAttention",
@@ -866,6 +870,36 @@ class FeatureDGFE(nn.Module):
         return out
 
 
+class MaskedP2DetailReconstruction(nn.Module):
+    """Train-only masked local-detail reconstruction for P2 features."""
+
+    def __init__(self, c1: int, mask_prob: float = 0.35, pool_kernel: int = 3, hidden_ratio: float = 0.5) -> None:
+        super().__init__()
+        hidden = max(int(c1 * float(hidden_ratio)), 8)
+        self.mask_prob = float(mask_prob)
+        self.pool_kernel = max(int(pool_kernel) | 1, 3)
+        self.reconstruct = nn.Sequential(
+            nn.Conv2d(c1, hidden, 1, bias=False),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(hidden, c1, 3, padding=1, bias=False),
+        )
+        self.last_aux: dict[str, torch.Tensor] | None = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if not self.training or self.mask_prob <= 0.0:
+            self.last_aux = None
+            return x
+        detail = x - F.avg_pool2d(x, self.pool_kernel, stride=1, padding=self.pool_kernel // 2)
+        mask = (torch.rand((x.shape[0], 1, *x.shape[-2:]), device=x.device) < self.mask_prob).to(dtype=x.dtype)
+        masked = x - mask * detail
+        self.last_aux = {
+            "detail_pred": self.reconstruct(masked),
+            "detail_target": detail.detach(),
+            "detail_mask": mask,
+        }
+        return masked
+
+
 class MS_Scharr_EnSimAM(nn.Module):
     """Multi-scale local-variance EnSimAM with Scharr edge attention."""
 
@@ -1179,6 +1213,157 @@ class DFL(nn.Module):
         b, _, a = x.shape  # batch, channels, anchors
         return self.conv(x.view(b, 4, self.c1, a).transpose(2, 1).softmax(1)).view(b, 4, a)
         # return self.conv(x.view(b, self.c1, 4, a).softmax(1)).view(b, 4, a)
+
+
+class _GridSampleDeformConv2d(nn.Module):
+    """Pure-PyTorch deformable convolution used by the LMSCA head block."""
+
+    def __init__(self, c1: int, c2: int, k: int = 3, padding: int = 1):
+        super().__init__()
+        self.k = k
+        self.padding = padding
+        self.weight = nn.Parameter(torch.empty(c2, c1, k, k))
+        nn.init.kaiming_uniform_(self.weight, a=1)
+
+    def forward(self, x: torch.Tensor, offset: torch.Tensor) -> torch.Tensor:
+        orig_dtype = x.dtype
+        x = x.float()
+        offset = offset.float()
+        b, _, h, w = x.shape
+        k2 = self.k * self.k
+        if offset.shape[1] != 2 * k2:
+            raise ValueError(f"Expected {2 * k2} offset channels, got {offset.shape[1]}")
+        if self.padding:
+            x = F.pad(x, (self.padding, self.padding, self.padding, self.padding))
+        hp, wp = x.shape[-2:]
+        device = x.device
+        yy, xx = torch.meshgrid(
+            torch.arange(h, device=device, dtype=torch.float32),
+            torch.arange(w, device=device, dtype=torch.float32),
+            indexing="ij",
+        )
+        yy, xx = yy.unsqueeze(0), xx.unsqueeze(0)
+        out = x.new_zeros(b, self.weight.shape[0], h, w)
+        for ky in range(self.k):
+            for kx in range(self.k):
+                idx = ky * self.k + kx
+                sample_y = yy + ky + offset[:, 2 * idx]
+                sample_x = xx + kx + offset[:, 2 * idx + 1]
+                grid_y = sample_y.mul(2.0 / max(hp - 1, 1)).sub(1.0)
+                grid_x = sample_x.mul(2.0 / max(wp - 1, 1)).sub(1.0)
+                grid = torch.stack((grid_x, grid_y), dim=-1)
+                sampled = F.grid_sample(x, grid, mode="bilinear", padding_mode="zeros", align_corners=True)
+                out = out + torch.einsum("bchw,oc->bohw", sampled, self.weight[:, :, ky, kx].float())
+        return out.to(orig_dtype)
+
+
+class DeformableHeadConv(nn.Module):
+    """LMSCA deformable refinement block for final detection features."""
+
+    def __init__(self, c1: int, c2: int, k: int = 3, gamma_init: float = 0.0, act: bool = True):
+        super().__init__()
+        if k % 2 == 0:
+            raise ValueError(f"DeformableHeadConv kernel size must be odd, got {k}")
+        self.offset = nn.Conv2d(c1, 2 * k * k, kernel_size=3, stride=1, padding=1)
+        self.deform = _GridSampleDeformConv2d(c1, c2, k=k, padding=autopad(k))
+        self.bn = nn.BatchNorm2d(c2)
+        self.act = Conv.default_act if act else nn.Identity()
+        self.shortcut = c1 == c2
+        self.gamma = nn.Parameter(torch.tensor(float(gamma_init))) if self.shortcut else None
+        self.proj = nn.Identity() if c1 == c2 else Conv(c1, c2, 1, 1, act=False)
+        nn.init.zeros_(self.offset.weight)
+        nn.init.zeros_(self.offset.bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = self.act(self.bn(self.deform(x, self.offset(x))))
+        return x + self.gamma * y if self.shortcut else self.proj(x) + y
+
+
+class LDown(nn.Module):
+    """Depthwise spatial reduction followed by pointwise projection."""
+
+    def __init__(self, c1: int, c2: int, k: int = 3, s: int = 2, act: bool = True):
+        super().__init__()
+        self.dw = Conv(c1, c1, k, s, g=c1, act=act)
+        self.pw = Conv(c1, c2, 1, 1, act=act)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.pw(self.dw(x))
+
+
+class IRDCBUnit(nn.Module):
+    """Inverted residual depthwise unit used inside LMSCA IRDCB."""
+
+    def __init__(self, c: int, expansion: float = 2.0, shortcut: bool = True):
+        super().__init__()
+        hidden = max(8, int(c * expansion))
+        self.expand = Conv(c, hidden, 1, 1)
+        self.dw1 = Conv(hidden, hidden, 3, 1, g=hidden)
+        self.dw2 = Conv(hidden, hidden, 3, 1, g=hidden)
+        self.project = Conv(hidden, c, 1, 1, act=False)
+        self.shortcut = shortcut
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = self.project(self.dw2(self.dw1(self.expand(x))))
+        return x + y if self.shortcut else y
+
+
+class IRDCB(nn.Module):
+    """C2f-compatible IRDCB neck block from the reference LMSCA implementation."""
+
+    def __init__(self, c1: int, c2: int, n: int = 1, expansion: float = 2.0, shortcut: bool = True, e: float = 0.5):
+        super().__init__()
+        self.c = int(c2 * e)
+        self.cv1 = Conv(c1, 2 * self.c, 1, 1)
+        self.cv2 = Conv((2 + n) * self.c, c2, 1, 1)
+        self.m = nn.ModuleList(IRDCBUnit(self.c, expansion=expansion, shortcut=shortcut) for _ in range(n))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        y = list(self.cv1(x).chunk(2, 1))
+        y.extend(m(y[-1]) for m in self.m)
+        return self.cv2(torch.cat(y, 1))
+
+    def forward_split(self, x: torch.Tensor) -> torch.Tensor:
+        y = list(self.cv1(x).split((self.c, self.c), 1))
+        y.extend(m(y[-1]) for m in self.m)
+        return self.cv2(torch.cat(y, 1))
+
+
+class P2LocalToP3(nn.Module):
+    """Inject P2 detail into P3 while keeping P2 out of Detect."""
+
+    def __init__(self, channels: list[int], c2: int, k: int = 3, gamma_init: float = 0.0, gate_scale: float = 1.0):
+        super().__init__()
+        if len(channels) != 2:
+            raise ValueError(f"P2LocalToP3 expects [P2, P3] channels, got {channels}")
+        c_p2, c_p3 = channels
+        self.p2_proj = Conv(c_p2, c2, 1, 1)
+        self.p3_proj = Conv(c_p3, c2, 1, 1)
+        self.gate = nn.Sequential(Conv(2 * c2, c2, k, 1, g=c2), nn.Conv2d(c2, c2, 1), nn.Sigmoid())
+        self.context_down = LDown(c2, c2, k=3, s=2)
+        self.gamma = nn.Parameter(torch.tensor(float(gamma_init)))
+        self.gate_scale = float(gate_scale)
+
+    @staticmethod
+    def _resize_to(x: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
+        return x if x.shape[-2:] == size else F.interpolate(x, size=size, mode="bilinear", align_corners=False)
+
+    def _to_p3_size(self, x: torch.Tensor, target_size: tuple[int, int]) -> torch.Tensor:
+        if x.shape[-2:] == target_size:
+            return x
+        if x.shape[-2] == target_size[0] * 2 and x.shape[-1] == target_size[1] * 2:
+            return self.context_down(x)
+        return F.interpolate(x, size=target_size, mode="bilinear", align_corners=False)
+
+    def forward(self, x: list[torch.Tensor]) -> torch.Tensor:
+        p2, p3 = x
+        target_size = p3.shape[-2:]
+        p3_base = self.p3_proj(p3)
+        p2_detail = self.p2_proj(p2)
+        p3_up = self._resize_to(p3_base, p2_detail.shape[-2:])
+        gate = self.gate(torch.cat((p2_detail, p3_up), dim=1))
+        context = self._to_p3_size(gate * p2_detail, target_size)
+        return p3_base + self.gamma * self.gate_scale * context
 
 
 class WeightedAdd(nn.Module):
@@ -4423,16 +4608,16 @@ class P1FusionLocalDetail(nn.Module):
         super().__init__()
         c_p2, c_p1 = c_in[0], c_in[1]
         self.downsample = nn.MaxPool2d(kernel_size=2, stride=2)
-
+        
         # 1x1 projection Conv if channels mismatch
         if c_p2 != c_p1:
             self.proj = nn.Conv2d(c_p1, c_p2, kernel_size=1, bias=False)
         else:
             self.proj = nn.Identity()
-
+            
         self.local_pool = nn.AvgPool2d(kernel_size=kernel_size, stride=1, padding=kernel_size//2)
         self.beta = nn.Parameter(torch.tensor(beta)) # Learnable scale factor
-
+        
     def forward(self, x: list[torch.Tensor]) -> torch.Tensor:
         x_p2, x_p1 = x[0], x[1]
         p1_down = self.downsample(x_p1)
@@ -4451,14 +4636,14 @@ class P1PlainFusion(nn.Module):
         super().__init__()
         c_p2, c_p1 = c_in[0], c_in[1]
         self.downsample = nn.MaxPool2d(kernel_size=kernel_size, stride=2, padding=kernel_size//2)
-
+        
         if c_p2 != c_p1:
             self.proj = nn.Conv2d(c_p1, c_p2, kernel_size=1, bias=False)
         else:
             self.proj = nn.Identity()
-
+            
         self.beta = nn.Parameter(torch.tensor(beta))
-
+        
     def forward(self, x: list[torch.Tensor]) -> torch.Tensor:
         x_p2, x_p1 = x[0], x[1]
         p1_down = self.downsample(x_p1)
@@ -4474,50 +4659,50 @@ class P1GER(nn.Module):
         super().__init__()
         c_p2, c_p1 = c_in[0], c_in[1]
         self.downsample = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
-
+        
         if c_p2 != c_p1:
             self.proj = nn.Conv2d(c_p1, c_p2, kernel_size=1, bias=False)
         else:
             self.proj = nn.Identity()
-
+            
         self.local_pool = nn.AvgPool2d(kernel_size=kernel_size, stride=1, padding=kernel_size//2)
         self.gate_conv = nn.Conv2d(3, 1, kernel_size=3, padding=1)
-
+        
         # Initialize gate closed-ish (bias=-4.0 -> sigmoid(-4.0) = ~0.018)
         nn.init.zeros_(self.gate_conv.weight)
         nn.init.constant_(self.gate_conv.bias, -4.0)
-
+        
         # Standard initialized final projection to ensure non-zero gradients for the gate
         self.zero_conv = nn.Conv2d(c_p2, c_p2, kernel_size=1, bias=False)
-
+        
     def forward(self, x: list[torch.Tensor]) -> torch.Tensor:
         x_p2, x_p1 = x[0], x[1]
-
+        
         # 1. Downsample P1
         p1_down = self.downsample(x_p1)
-
+        
         # 2. Extract evidence directly from P1 (no projection bias)
         avg_p1 = self.local_pool(p1_down)
         E1 = torch.mean(torch.abs(p1_down - avg_p1), dim=1, keepdim=True)
-
+        
         # Extract evidence from P2
         avg_P2 = self.local_pool(x_p2)
         E2 = torch.mean(torch.abs(x_p2 - avg_P2), dim=1, keepdim=True)
-
+        
         # 3. Per-sample relative normalization
         s1 = E1.mean((2, 3), keepdim=True).detach().clamp_min(1e-6)
         s2 = E2.mean((2, 3), keepdim=True).detach().clamp_min(1e-6)
-
+        
         E1n = (E1 / s1).clamp(max=5.0)
         E2n = (E2 / s2).clamp(max=5.0)
-
+        
         # 4. Discrepancy map D
         D = torch.clamp(E1n - E2n, min=0.0)
-
+        
         # 5. Gating
         gate_input = torch.cat([E1n, E2n, D], dim=1)
         G = torch.sigmoid(self.gate_conv(gate_input))
-
+        
         # 6. Rescue feature projection and injection
         R = self.proj(p1_down)
         R_out = self.zero_conv(R)
@@ -4535,55 +4720,55 @@ class P1DRR(nn.Module):
         c_p2, c_p1 = c_in[0], c_in[1]
         self.downsample = nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
         self.local_pool = nn.AvgPool2d(kernel_size=kernel_size, stride=1, padding=kernel_size//2, count_include_pad=False)
-
+        
         # 1. Detail Projection (from c_p1 to c_p2)
         if c_p2 != c_p1:
             self.proj = nn.Conv2d(c_p1, c_p2, kernel_size=1, bias=False)
         else:
             self.proj = nn.Identity()
-
+            
         # Zero-initialized final projection to ensure exact baseline identity at start
         self.zero_conv = nn.Conv2d(c_p2, c_p2, kernel_size=1, bias=False)
         nn.init.zeros_(self.zero_conv.weight)
-
+        
         # 2. Gate Predictor (phi)
         self.phi = nn.Conv2d(c_p2, 8, kernel_size=1, bias=False) # Compress P2 semantics to 8 channels
         self.gate_conv = nn.Conv2d(8 + 1, 1, kernel_size=3, padding=1) # 8 channels (S) + 1 channel (e_L)
-
+        
         # Initialize gate bias to -2.0 (G ≈ 0.12 initially)
         nn.init.zeros_(self.gate_conv.weight)
         nn.init.constant_(self.gate_conv.bias, -2.0)
-
+        
         # Track gate tensor for loss calculation
         self.gate_tensor = None
-
+        
     def forward(self, x: list[torch.Tensor]) -> torch.Tensor:
         x_p2, x_p1 = x[0], x[1]
-
+        
         # 1. Extract raw details before channel mixing
         p1_down = self.downsample(x_p1)
         local_avg = self.local_pool(p1_down)
         L = torch.clamp(p1_down - local_avg, min=0.0) # (B, c_p1, H, W)
-
+        
         # 2. Project details
         R = self.zero_conv(self.proj(L)) # (B, c_p2, H, W)
-
+        
         # 3. Predict gate combining P2 semantics (S) and detail strength (e_L)
         S = self.phi(x_p2)
         e_L = torch.mean(L, dim=1, keepdim=True)
-
+        
         gate_input = torch.cat([S, e_L], dim=1)
         G = torch.sigmoid(self.gate_conv(gate_input))
-
+        
         if self.training:
             self.gate_tensor = G
-
+            
         return x_p2 + G * R
 
 
 class ChannelKVCompressedAttention(nn.Module):
     """Channel-wise Key-Value Compressed Attention (Channel-KVCA).
-
+    
     Treats channels as tokens and compressed spatial positions as token features.
     Computes global channel affinity matrix A [B, C, C] and applies it to full-resolution values V [B, C, H*W].
     Does not transport information across spatial coordinates.
@@ -4595,7 +4780,7 @@ class ChannelKVCompressedAttention(nn.Module):
         self.sr_ratio = max(1, int(sr_ratio))
         self.mode = mode
         self.temperature = nn.Parameter(torch.tensor(1.0))
-
+        
         # Spatial compression
         if self.mode == "group_weight" and self.sr_ratio > 1:
             self.group_score = nn.Linear(channels, 1)
@@ -4611,44 +4796,44 @@ class ChannelKVCompressedAttention(nn.Module):
         self.k = nn.Conv1d(channels, channels, 1, bias=False)
         self.v = nn.Conv2d(channels, channels, 1, bias=False)
         self.proj = nn.Conv2d(channels, channels, 1, bias=False)
-
+        
         # Initialize projection weights
         self.beta = nn.Parameter(torch.tensor(0.0))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         b, c, h, w = x.shape
-
+        
         # 1. Compress spatial dimension of F to get T [B, C, N]
         if self.group_score is not None:
             t = _group_weight_compress(x, self.sr_ratio, self.group_score)
         else:
             t = self.compress(x)
-
+            
         t = t.flatten(2)  # [B, C, N]
-
+        
         # 2. Query & Key projections (treating channels as tokens, N as channel embedding size)
         q = self.q(t)  # [B, C, N]
         k = self.k(t)  # [B, C, N]
-
+        
         # Normalize q and k along spatial dimension N to stabilize attention logits
         q = F.normalize(q, dim=-1)
         k = F.normalize(k, dim=-1)
-
+        
         # 3. Compute global channel affinity matrix A [B, C, C]
         a = torch.matmul(q, k.transpose(-1, -2))  # [B, C, C]
-
+        
         # Softmax over channel key dimension (dim=-1)
         temp = torch.clamp(self.temperature, min=0.01, max=10.0)
         a = torch.softmax(a / temp, dim=-1)
-
+        
         # 4. Value projection of full-resolution F: V [B, C, HW]
         v = self.v(x).flatten(2)  # [B, C, HW]
-
+        
         # 5. Apply channel affinity matrix to values
         y = torch.matmul(a, v)
-
+        
         # 6. Reshape & Project back
         y = y.view(b, c, h, w)
         y = self.proj(y)
-
+        
         return x + self.beta * y

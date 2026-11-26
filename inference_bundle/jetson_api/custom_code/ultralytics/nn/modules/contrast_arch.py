@@ -33,60 +33,6 @@ class SENetV2(nn.Module):
         return x * torch.sigmoid(self.mix(excitation))
 
 
-class LocalVarianceSimAM(nn.Module):
-    """EnSimAM without its edge branch: global SimAM plus local variance.
-
-    EnSimAM weights its global/local/edge branches as 0.5/0.25/0.25.
-    Removing edge and renormalizing the retained weights gives 2/3 and 1/3,
-    preserving the original relative contribution of the two kept branches.
-    """
-
-    def __init__(self, lambd: float = 1e-4, alpha: float = 1.0) -> None:
-        super().__init__()
-        self.lambd = float(lambd)
-        self.alpha = float(alpha)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        mean = x.mean(dim=(2, 3), keepdim=True)
-        var = (x - mean).pow(2).mean(dim=(2, 3), keepdim=True)
-        energy = (x - mean).pow(2) / (4 * (var + self.lambd)) + 0.5
-        global_attention = torch.sigmoid(1.0 / energy)
-
-        local_mean = F.avg_pool2d(x, kernel_size=3, stride=1, padding=1)
-        local_var = F.avg_pool2d((x - local_mean).pow(2), kernel_size=3, stride=1, padding=1)
-        local_attention = torch.sigmoid(self.alpha * local_var)
-
-        attention = (2.0 / 3.0) * global_attention + (1.0 / 3.0) * local_attention
-        return x * attention
-
-
-class SENetV2LocalVarianceSimAM(nn.Module):
-    """Sequential SESA-style refinement: SENetV2 then LocalVarianceSimAM."""
-
-    def __init__(self, channels: int, reduction: int = 16, lambd: float = 1e-4, alpha: float = 1.0) -> None:
-        super().__init__()
-        self.senet = SENetV2(channels, reduction)
-        self.lv_simam = LocalVarianceSimAM(lambd=lambd, alpha=alpha)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.lv_simam(self.senet(x))
-
-
-class ResidualSENetV2LocalVarianceSimAM(nn.Module):
-    """Identity-initialized wrapper around the complete sequential refinement."""
-
-    def __init__(self, channels: int, reduction: int = 16, lambd: float = 1e-4, alpha: float = 1.0) -> None:
-        super().__init__()
-        self.refine = SENetV2LocalVarianceSimAM(
-            channels, reduction=reduction, lambd=lambd, alpha=alpha
-        )
-        self.beta = nn.Parameter(torch.zeros(()))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        refined = self.refine(x)
-        return x + self.beta * (refined - x)
-
-
 class _ContrastCueEncoder(nn.Module):
     def __init__(self, channels: int, hidden: int = 32) -> None:
         super().__init__()
@@ -264,8 +210,6 @@ class ASFHighResFusion(nn.Module):
 
 
 __all__ = (
-    "SENetV2", "LocalVarianceSimAM", "SENetV2LocalVarianceSimAM",
-    "ResidualSENetV2LocalVarianceSimAM", "SENetV2EnSimAM",
-    "LocalChromaContrast9x9", "LocalChromaSharedGuidance",
+    "SENetV2", "SENetV2EnSimAM", "LocalChromaContrast9x9", "LocalChromaSharedGuidance",
     "LocalChromaClsGuidance", "ContrastSharedSENetV2EnSimAM", "ContrastClsGuidance", "ASFHighResFusion",
 )

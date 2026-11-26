@@ -1,18 +1,6 @@
-# Raw dataset placeholder
+# Dataset inputs
 
-Place the extracted **LEVIR-Ship raw dataset** in this directory. Do not commit
-the images or labels to Git.
+Dataset conversion and storage stay outside the submission because the datasets are not committed.
+Training scripts consume an existing Ultralytics dataset YAML through `--data`.
 
-Expected source layout for `prepare_yolo_data.py`:
-
-```text
-data/
-├── images/   # source PNG images
-└── labels/   # matching YOLO TXT labels
-```
-
-Build the deterministic YOLO split with:
-
-```bash
-python prepare_yolo_data.py --data-root data --out-root yolo_data --split-seed 42
-```
+The report protocols use fixed split seed `42`. Dataset roots remain runtime inputs and are not committed here.

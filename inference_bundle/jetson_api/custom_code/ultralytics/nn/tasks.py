@@ -12,6 +12,52 @@ import torch.nn as nn
 
 from ultralytics.nn.autobackend import check_class_names
 from ultralytics.nn.modules import (
+    ASRMCandidateSparseRefine,
+    ASRMDetailPriorDownsample,
+    ASRMP4SemanticVerifyResidual,
+    ASRMStructuralPrior,
+    AdaptiveSRM,
+    ASFHighResFusion,
+    CARAFE,
+    ContrastClsFTSCDetect,
+    ContrastClsGuidance,
+    ContrastSharedSENetV2EnSimAM,
+    ContextAwareASRMRefine,
+    ExplicitCueGuidance,
+    FTSCDetect,
+    InputASRMAttentionGuidedP2,
+    InputASRMAuxiliaryAttention,
+    InputGuidedContextRefine,
+    InputGuidedP2P3ContextRefine,
+    InputGuidedP34ContextRefine,
+    LocalChromaClsGuidance,
+    LocalChromaContrast9x9,
+    LocalChromaSharedGuidance,
+    P2ASRMFusion,
+    P2GuidedCARAFE,
+    P2GuidedDeformConv,
+    P2GuidedDynamicConv,
+    P2GuidedGatedModulation,
+    P2GuidedLocalCrossAttention,
+    ResidualMSSEnSimAM,
+    RGBToHSV,
+    SaturationFeatureFilter,
+    SaturationGuidedP3F2Residual,
+    SaturationGuidedP3Residual,
+    SaturationP2Cue,
+    SaturationP2Residual,
+    SaturationStemF2Residual,
+    RegularizedSaturationF2Fusion,
+    DualGateP2P3Residual,
+    FilteredP2GuidedP3Residual,
+    SENetV2,
+    SENetV2EnSimAM,
+    SPGFusion,
+    SRMClsDetect,
+    SRMEdgeRefine,
+    SRMF2Guidance,
+    SRMSemanticGate,
+    SaturationSAGRIFPNP2,
     AIFI,
     C1,
     C2,
@@ -20,6 +66,11 @@ from ultralytics.nn.modules import (
     C3TR,
     CBAM,
     ChannelAttention,
+    P2AmplitudeCalibrator,
+    AmplitudePerturbation,
+    LearnableGlobalScalar,
+    MatchedChannelPerturbation,
+    P2FeatureProbe,
     ELAN1,
     OBB,
     OBB26,
@@ -30,21 +81,8 @@ from ultralytics.nn.modules import (
     A2C2f,
     AConv,
     ADown,
-    ASRMCandidateSparseRefine,
-    ASRMDetailPriorDownsample,
-    ASRMP4SemanticVerifyResidual,
-    ASRMStructuralPrior,
-    AdaptiveSRM,
-    RGBToHSV,
-    RGBColorAugment,
-    RGBExplicitCue,
-    EdgeCueFusion,
-    P2EdgeCueFusion,
-    P3EdgeCueFusion,
-    ExplicitCueGuidance,
     AdversarialPerturbationInjection,
     ASFAttention,
-    ASFHighResFusion,
     BiLevelRoutingAttention,
     BoundaryFeatureBlock,
     ConflictFineReconstruction,
@@ -60,18 +98,6 @@ from ultralytics.nn.modules import (
     C2fNAT,
     C2fPSA,
     EnSimAM,
-    ContrastClsGuidance,
-    ContrastSharedSENetV2EnSimAM,
-    ContrastClsFTSCDetect,
-    LocalChromaClsGuidance,
-    LocalChromaContrast9x9,
-    LocalChromaSharedGuidance,
-    LocalVarianceSimAM,
-    ResidualSENetV2LocalVarianceSimAM,
-    SENetV2,
-    SENetV2EnSimAM,
-    SENetV2LocalVarianceSimAM,
-    MS_Scharr_EnSimAM,
     EnSimAMEdgeRepC2f,
     FeatureDGFE,
     GCTS,
@@ -81,70 +107,52 @@ from ultralytics.nn.modules import (
     C3x,
     CBFuse,
     CBLinear,
-    CARAFE,
-    P2GuidedCARAFE,
     Classify,
     Concat,
-    ContextAwareASRMRefine,
     Conv,
+    SPDConv,
     Conv2,
     ConvTranspose,
     Detect,
-    FTSCDetect,
-    SRMClsDetect,
     DetectClsAttention,
+    DeformableHeadConv,
     HVDecoupledDetect,
     P2NUDFLDetect,
     P3NUDFLDetect,
+    P2ColorCueFusion,
+    EdgeCueFusion,
+    P2EdgeCueFusion,
+    P3EdgeCueFusion,
+    RGBColorAugment,
+    RGBExplicitCue,
     DWConv,
     DWConvTranspose2d,
     Focus,
+    FTSCFeatureCalibrator,
     GhostBottleneck,
     GhostConv,
     HGBlock,
     HGStem,
     ImagePoolingAttn,
+    IRDCB,
     Index,
-    InputASRMAttentionGuidedP2,
-    InputASRMAuxiliaryAttention,
-    InputGuidedContextRefine,
-    InputGuidedP2P3ContextRefine,
-    InputGuidedP34ContextRefine,
     FullSelfAttention,
     GlobalChannelContextCalibration,
     KVCompressedAttention,
     PatchKVCompressedAttention,
     SpatialAttention,
-    SPDConv,
-    SPGFusion,
     KVCompressedAttentionPartial,
     KVCompressedTransformerEncoder,
+    LDown,
     ChannelKVCompressedAttention,
     LRPCHead,
-    P2ASRMFusion,
-    P2GuidedDeformConv,
-    P2GuidedDynamicConv,
-    P2GuidedGatedModulation,
-    P2GuidedLocalCrossAttention,
-    SaturationFeatureFilter,
-    SaturationGuidedP3Residual,
-    SaturationP2Cue,
-    SaturationP2Residual,
-    FilteredP2GuidedP3Residual,
-    DualGateP2P3Residual,
-    SaturationStemF2Residual,
-    SaturationGuidedP3F2Residual,
-    RegularizedSaturationF2Fusion,
-    SRMF2Guidance,
-    ResidualMSSEnSimAM,
-    SRMEdgeRefine,
-    SRMSemanticGate,
-    SaturationSAGRIFPNP2,
     LocalDetailRepC2f,
+    MaskedP2DetailReconstruction,
     P1FusionLocalDetail,
     P1GER,
     P1PlainFusion,
     P1DRR,
+    P2LocalToP3,
     M3NATFuse,
     NATBlock,
     Pose,
@@ -275,6 +283,17 @@ class BaseModel(torch.nn.Module):
             x[1]["dgfe_aux"] = dgfe_aux
         return x
 
+    @staticmethod
+    def _attach_p2_detail_aux(x, p2_detail_aux):
+        """Attach collected masked P2 detail auxiliary tensors to raw Detect predictions."""
+        if not p2_detail_aux:
+            return x
+        if isinstance(x, dict):
+            x["p2_detail_aux"] = p2_detail_aux
+        elif isinstance(x, tuple) and len(x) > 1 and isinstance(x[1], dict):
+            x[1]["p2_detail_aux"] = p2_detail_aux
+        return x
+
     def _predict_once(self, x, profile=False, visualize=False, embed=None):
         """Perform a forward pass through the network.
 
@@ -288,20 +307,24 @@ class BaseModel(torch.nn.Module):
             (torch.Tensor): The last output of the model.
         """
         img0 = x
-        y, dt, embeddings, dgfe_aux = [], [], [], []  # outputs
+        y, dt, embeddings, dgfe_aux, p2_detail_aux = [], [], [], [], []  # outputs
         embed = frozenset(embed) if embed is not None else {-1}
         max_idx = max(embed)
         for m in self.model:
             if m.f != -1:  # if not from previous layer
                 x = y[m.f] if isinstance(m.f, int) else [x if j == -1 else y[j] for j in m.f]  # from earlier layers
-            if profile and not isinstance(m, (FeatureDGFE, EdgeCueFusion)):
+            if profile and not isinstance(m, (FeatureDGFE, MaskedP2DetailReconstruction, P2ColorCueFusion, EdgeCueFusion)):
                 self._profile_one_layer(m, x, dt)
-            if isinstance(m, (EdgeCueFusion,)):
+            if isinstance(m, (P2ColorCueFusion, EdgeCueFusion)):
                 x = m(x, img0)
             elif isinstance(m, FeatureDGFE):
                 x = m(x, img0)
                 if m.last_aux is not None:
                     dgfe_aux.append(m.last_aux)
+            elif isinstance(m, MaskedP2DetailReconstruction):
+                x = m(x)
+                if m.last_aux is not None:
+                    p2_detail_aux.append(m.last_aux)
             else:
                 x = m(x)  # run
             y.append(x if m.i in self.save else None)  # save output
@@ -311,7 +334,7 @@ class BaseModel(torch.nn.Module):
                 embeddings.append(torch.nn.functional.adaptive_avg_pool2d(x, (1, 1)).squeeze(-1).squeeze(-1))  # flatten
                 if m.i == max_idx:
                     return torch.unbind(torch.cat(embeddings, 1), dim=0)
-        return self._attach_dgfe_aux(x, dgfe_aux)
+        return self._attach_p2_detail_aux(self._attach_dgfe_aux(x, dgfe_aux), p2_detail_aux)
 
     def _predict_once_full_y(self, x):
         """Like _predict_once but also returns the save-filtered y-list for partial forward caching.
@@ -321,20 +344,24 @@ class BaseModel(torch.nn.Module):
                 output of self.model[i] when i is in self.save, else None.
         """
         img0 = x
-        y, dgfe_aux = [], []
+        y, dgfe_aux, p2_detail_aux = [], [], []
         for m in self.model:
             if m.f != -1:
                 x = y[m.f] if isinstance(m.f, int) else [x if j == -1 else y[j] for j in m.f]
-            if isinstance(m, (EdgeCueFusion,)):
+            if isinstance(m, (P2ColorCueFusion, EdgeCueFusion)):
                 x = m(x, img0)
             elif isinstance(m, FeatureDGFE):
                 x = m(x, img0)
                 if m.last_aux is not None:
                     dgfe_aux.append(m.last_aux)
+            elif isinstance(m, MaskedP2DetailReconstruction):
+                x = m(x)
+                if m.last_aux is not None:
+                    p2_detail_aux.append(m.last_aux)
             else:
                 x = m(x)
             y.append(x if m.i in self.save else None)
-        return self._attach_dgfe_aux(x, dgfe_aux), y
+        return self._attach_p2_detail_aux(self._attach_dgfe_aux(x, dgfe_aux), p2_detail_aux), y
 
     def _predict_perturbed_partial(self, api, img0) -> torch.Tensor:
         """Run the perturbed forward pass only from api.layer_idx onward.
@@ -360,7 +387,7 @@ class BaseModel(torch.nn.Module):
         y = list(api._cached_clean_y)  # shallow copy; length == len(self.model)
         x = api._clean_input  # clean input to the API layer (identical to clean pass)
 
-        dgfe_aux = []
+        dgfe_aux, p2_detail_aux = [], []
         for m in self.model:
             if m.i < api.layer_idx:
                 continue  # skip backbone and early neck — already in y
@@ -371,15 +398,21 @@ class BaseModel(torch.nn.Module):
                 if m.f != -1:
                     x = (y[m.f] if isinstance(m.f, int)
                          else [x if j == -1 else y[j] for j in m.f])
-                if isinstance(m, FeatureDGFE):
+                if isinstance(m, (P2ColorCueFusion, EdgeCueFusion)):
+                    x = m(x, img0)
+                elif isinstance(m, FeatureDGFE):
                     x = m(x, img0)
                     if m.last_aux is not None:
                         dgfe_aux.append(m.last_aux)
+                elif isinstance(m, MaskedP2DetailReconstruction):
+                    x = m(x)
+                    if m.last_aux is not None:
+                        p2_detail_aux.append(m.last_aux)
                 else:
                     x = m(x)
             if m.i in self.save:
                 y[m.i] = x  # overwrite with freshly computed output
-        return self._attach_dgfe_aux(x, dgfe_aux)
+        return self._attach_p2_detail_aux(self._attach_dgfe_aux(x, dgfe_aux), p2_detail_aux)
 
     def _predict_augment(self, x):
         """Perform augmentations on input image x and return augmented inference."""
@@ -705,6 +738,11 @@ class BaseModel(torch.nn.Module):
         if getattr(self, "criterion", None) is None:
             self.criterion = self.init_criterion()
 
+        head = self.model[-1]
+        hbs_enabled = bool(getattr(head, "hbs_enabled", False))
+        if hbs_enabled and self._api_modules():
+            raise RuntimeError("HBS and API cannot be enabled in the same ablation case.")
+
         if preds is None:
             api_loss = self._api_adversarial_loss(batch)
             if api_loss is not None:
@@ -715,11 +753,48 @@ class BaseModel(torch.nn.Module):
             finally:
                 clear_boundary_context()
         loss, items = self.criterion(preds, batch)
+        hbs_metrics = {}
+        if hbs_enabled and self.training and torch.is_grad_enabled():
+            if isinstance(preds, dict) and "one2many" in preds:
+                raise NotImplementedError("HBS auxiliary training is not implemented for end-to-end Detect heads.")
+            if not isinstance(preds, dict) or "feats" not in preds:
+                raise TypeError("HBS auxiliary training requires Detect predictions containing FPN features.")
+            auxiliary_preds = head.hbs_auxiliary_predictions(preds["feats"], batch)
+            if getattr(self, "_hbs_auxiliary_criterion", None) is None:
+                self._hbs_auxiliary_criterion = v8DetectionLoss(self, enable_ftsc=False)
+            self._hbs_auxiliary_criterion.epoch = getattr(self.criterion, "epoch", 0)
+            if self.criterion.last_assignment is None:
+                raise RuntimeError("Clean TAL assignment was not captured for the HBS auxiliary loss.")
+            self._hbs_auxiliary_criterion.assignment_override = self.criterion.last_assignment
+            auxiliary_loss, auxiliary_items = self._hbs_auxiliary_criterion(auxiliary_preds, batch)
+            if loss.numel() < 3 or auxiliary_loss.numel() < 3:
+                raise RuntimeError("HBS requires box, classification, and DFL loss components.")
+            weight = head.hbs_auxiliary_weight
+            loss = loss.clone()
+            items = items.clone()
+            loss[:3] = loss[:3] + weight * auxiliary_loss[:3]
+            items[:3] = items[:3] + weight * auxiliary_items[:3].detach()
+            head.last_hbs_metrics.update(
+                {
+                    "hbs_aux_box_loss": float(auxiliary_items[0].detach().item()),
+                    "hbs_aux_cls_loss": float(auxiliary_items[1].detach().item()),
+                    "hbs_aux_dfl_loss": float(auxiliary_items[2].detach().item()),
+                    "hbs_clean_assignment_reused": 1.0,
+                }
+            )
+            hbs_metrics = dict(head.last_hbs_metrics)
         diagnostics = {}
-        diagnostics.update(getattr(self.criterion, "positive_confidence_rescue_metrics", {}))
         diagnostics.update(getattr(self.criterion, "ftsc_metrics", {}))
+        diagnostics.update(getattr(self.criterion, "localization_distill_metrics", {}))
+        diagnostics.update(hbs_metrics)
+        diagnostics.update(getattr(self.criterion, "positive_confidence_rescue_metrics", {}))
         diagnostics.update(getattr(self.criterion, "consensus_metrics", {}))
         diagnostics.update(getattr(self.criterion, "psd_metrics", {}))
+        for module in self.modules():
+            if isinstance(module, EdgeCueFusion):
+                # Only the committed training-phase snapshot is valid here.
+                # Evaluation/profile forwards are intentionally excluded.
+                diagnostics.update(module.diagnostic_metrics(source="train"))
         assignment_context = getattr(self.criterion, "dbss_assignment_context", None)
         self.criterion.dbss_assignment_context = None
         for module in self.modules():
@@ -741,6 +816,9 @@ class BaseModel(torch.nn.Module):
         if diagnostics:
             sums = getattr(self, "_mechanism_epoch_sums", {})
             for name, value in diagnostics.items():
+                # Post-TAL support diagnostics are raw sufficient statistics;
+                # never average their batch fractions.  Epoch-level rates are
+                # derived from these totals in mechanism_epoch_metrics().
                 sums[name] = sums.get(name, 0.0) + value
             sums["_batch_count"] = sums.get("_batch_count", 0.0) + 1.0
             sums["_p2_positive_count"] = sums.get("_p2_positive_count", 0.0) + p2_positive_count
@@ -753,7 +831,7 @@ class BaseModel(torch.nn.Module):
         self._mechanism_epoch_sums = {}
 
     def mechanism_epoch_metrics(self) -> dict[str, float]:
-        """Return mean batch diagnostics plus epoch-level P2 assignment counts."""
+        """Return batch diagnostics plus globally aggregated post-TAL support."""
         sums = getattr(self, "_mechanism_epoch_sums", {})
         batches = sums.get("_batch_count", 0.0)
         if not batches:
@@ -766,6 +844,47 @@ class BaseModel(torch.nn.Module):
         p2_count = sums.get("_p2_positive_count", 0.0)
         metrics["p2_positive_count"] = p2_count
         metrics["p2_positive_fraction"] = p2_count / max(sums.get("_total_positive_count", 0.0), 1.0)
+        gt_count = sums.get("_tal_gt_count", 0.0)
+        if gt_count:
+            positive_count = sums.get("_tal_positive_count", 0.0)
+            metrics.update(
+                {
+                    "tal_gt_count": gt_count,
+                    "tal_positive_count": positive_count,
+                    "tal_mean_positives_per_gt": positive_count / gt_count,
+                    "tal_zero_positive_gt_fraction": sums.get("_tal_support_bin_0", 0.0) / gt_count,
+                    "tal_single_positive_gt_fraction": sums.get("_tal_support_bin_1", 0.0) / gt_count,
+                    "tal_two_positive_gt_fraction": sums.get("_tal_support_bin_2", 0.0) / gt_count,
+                    "tal_three_positive_gt_fraction": sums.get("_tal_support_bin_3", 0.0) / gt_count,
+                    "tal_four_positive_gt_fraction": sums.get("_tal_support_bin_4", 0.0) / gt_count,
+                    "tal_fiveplus_positive_gt_fraction": sum(
+                        sums.get(f"_tal_support_bin_{index}", 0.0) for index in range(5, 17)
+                    ) / gt_count,
+                    "ftsc_activation_rate": sums.get("_tal_support_ge2_count", 0.0) / gt_count,
+                    "tal_positive_count_p2": sums.get("_tal_positive_count_p2", 0.0),
+                    "tal_positive_count_p3": sums.get("_tal_positive_count_p3", 0.0),
+                    "tal_mean_p2_positives_per_gt": sums.get("_tal_positive_count_p2", 0.0) / gt_count,
+                    "tal_mean_p3_positives_per_gt": sums.get("_tal_positive_count_p3", 0.0) / gt_count,
+                    "tal_gt_support_p2_only_fraction": sums.get("_tal_gt_support_p2_only_count", 0.0) / gt_count,
+                    "tal_gt_support_p3_only_fraction": sums.get("_tal_gt_support_p3_only_count", 0.0) / gt_count,
+                    "tal_gt_support_p2_p3_fraction": sums.get("_tal_gt_support_p2_p3_count", 0.0) / gt_count,
+                    "tal_positive_share_p2": sums.get("_tal_positive_count_p2", 0.0) / max(positive_count, 1.0),
+                    "tal_positive_share_p3": sums.get("_tal_positive_count_p3", 0.0) / max(positive_count, 1.0),
+                }
+            )
+            # The histogram is a sufficient statistic for the exact discrete
+            # median; use both middle order statistics for even GT counts.
+            def _support_at(rank: float) -> float:
+                cumulative = 0.0
+                for index in range(17):
+                    cumulative += sums.get(f"_tal_support_bin_{index}", 0.0)
+                    if cumulative > rank:
+                        return float(index)
+                return 16.0
+
+            lower = _support_at((gt_count - 1.0) / 2.0)
+            upper = _support_at(gt_count / 2.0)
+            metrics["tal_median_positives_per_gt"] = (lower + upper) / 2.0
         return metrics
 
     def init_criterion(self):
@@ -954,7 +1073,17 @@ class DetectionModel(BaseModel):
 
     def init_criterion(self):
         """Initialize the loss criterion for the DetectionModel."""
-        return E2ELoss(self) if getattr(self, "end2end", False) else v8DetectionLoss(self)
+        if not getattr(self, "end2end", False):
+            return v8DetectionLoss(self)
+        # v10Detect retains the native generic E2ELoss weighting/decay path.
+        # FTSC is a post-TAL calibration of one-to-many supervision only.
+        if isinstance(self.model[-1], v10Detect):
+            return E2ELoss(
+                self,
+                one2many_loss_kwargs={"enable_ftsc": True},
+                one2one_loss_kwargs={"enable_ftsc": False},
+            )
+        return E2ELoss(self)
 
 
 class OBBModel(DetectionModel):
@@ -2214,8 +2343,10 @@ def parse_model(d, ch, verbose=True):
     box_detail_kernel = d.get("box_detail_kernel", 3)
     box_detail_gate = d.get("box_detail_gate", True)
     p2_offset_regression = d.get("p2_offset_regression", False)
-    ftsc = d.get("ftsc", None)
     p1_reg_injection = d.get("p1_reg_injection", False)
+    ftsc = d.get("ftsc", None)
+    hbs = d.get("hbs", None)
+    ghm = d.get("ghm", None)
     depth, width, kpt_shape = (d.get(x, 1.0) for x in ("depth_multiple", "width_multiple", "kpt_shape"))
     scale = d.get("scale")
     if scales:
@@ -2240,6 +2371,7 @@ def parse_model(d, ch, verbose=True):
         {
             Classify,
             Conv,
+            SPDConv,
             ConvTranspose,
             GhostConv,
             Bottleneck,
@@ -2257,6 +2389,8 @@ def parse_model(d, ch, verbose=True):
             C2fCBAM,
             C2fKV,
             C2fNAT,
+            IRDCB,
+            LDown,
             C3k2,
             RepNCSPELAN4,
             ELAN1,
@@ -2277,10 +2411,10 @@ def parse_model(d, ch, verbose=True):
             PoolingEdgeRepC2f,
             PSA,
             SCDown,
-            SPDConv,
             C2fCIB,
             A2C2f,
             BiLevelRoutingAttention,
+            DeformableHeadConv,
             FullSelfAttention,
             GlobalChannelContextCalibration,
             KVCompressedAttention,
@@ -2304,6 +2438,7 @@ def parse_model(d, ch, verbose=True):
             C2fCBAM,
             C2fKV,
             C2fNAT,
+            IRDCB,
             C3k2,
             C2fAttn,
             C3,
@@ -2375,19 +2510,15 @@ def parse_model(d, ch, verbose=True):
             if c2 != nc:
                 c2 = make_divisible(min(c2, max_channels) * width, 8)
             args = [c1, c2, *args[1:]]
-        elif m is P2GuidedCARAFE:
-            c2 = ch[f[0]]
-            args = [[ch[x] for x in f], *args]
-        elif m is CARAFE:
-            c2 = ch[f]
-            args = [c2, *args]
-        elif m in frozenset({EdgeCueFusion, P2EdgeCueFusion, P3EdgeCueFusion}):
+        elif m in frozenset({P2ColorCueFusion, EdgeCueFusion, P2EdgeCueFusion, P3EdgeCueFusion}):
             c2 = ch[f]
             args = [c2, *args]
         elif m is ASFAttention:
             c2 = ch[f]
             args = [c2, *args]
-        elif m in frozenset({AdversarialPerturbationInjection, BoundaryFeatureBlock, DBSS, DualIrreducibilityHIT, FeatureDGFE}):
+        elif m in frozenset(
+            {AdversarialPerturbationInjection, BoundaryFeatureBlock, DBSS, DualIrreducibilityHIT, FeatureDGFE, MaskedP2DetailReconstruction}
+        ):
             c2 = ch[f]
             args = [c2, *args]
         elif m is ConflictFineReconstruction:
@@ -2399,26 +2530,33 @@ def parse_model(d, ch, verbose=True):
         elif m is P1GER:
             c2 = ch[f[0]]
             args = [[ch[x] for x in f], *args]
-        elif m in frozenset({CBAM, ChannelAttention, SpatialAttention, ChannelKVCompressedAttention}):
+        elif m in frozenset({CBAM, ChannelAttention, SpatialAttention, ChannelKVCompressedAttention, P2AmplitudeCalibrator, LearnableGlobalScalar, MatchedChannelPerturbation, P2FeatureProbe, FTSCFeatureCalibrator}):
             c2 = ch[f]
             if m is not SpatialAttention:
                 args = [c2, *args]
+        elif m is AmplitudePerturbation:
+            c2 = ch[f]
         elif m is P1PlainFusion:
             c2 = ch[f[0]]
             args = [[ch[x] for x in f], *args]
         elif m is P1DRR:
             c2 = ch[f[0]]
             args = [[ch[x] for x in f], *args]
-        elif m in frozenset({EnSimAM, MS_Scharr_EnSimAM}):
+        elif m is EnSimAM:
             c2 = ch[f]
         elif m is WeightedAdd:
             c2 = ch[f[0]] if isinstance(f, list) else ch[f]
-            if isinstance(f, list):
-                # The YAML source list defines how many aligned inputs are
-                # fused; do not leave the module at its two-input default.
-                args = [len(f), *args]
         elif m is AIFI:
             args = [ch[f], *args]
+        elif m is CARAFE:
+            c2 = ch[f]
+            args = [c2, *args]
+        elif m is P2GuidedCARAFE:
+            c2 = ch[f[0]]
+            args = [[ch[x] for x in f], *args]
+        elif m is P2LocalToP3:
+            c2 = make_divisible(min(args[0], max_channels) * width, 8)
+            args = [[ch[x] for x in f], c2, *args[1:]]
         elif m in frozenset({HGStem, HGBlock}):
             c1, cm, c2 = ch[f], args[0], args[1]
             args = [c1, cm, c2, *args[2:]]
@@ -2503,18 +2641,20 @@ def parse_model(d, ch, verbose=True):
                             p1_reg_injection,
                         ]
                     )
-                    if m in {FTSCDetect, ContrastClsFTSCDetect, SRMClsDetect}:
+                    if m is Detect:
+                        args.extend([ftsc, hbs, ghm, d.get("disable_experimental_detect_heads", False)])
+                    else:
                         args.append(ftsc)
             if m is Segment or m is YOLOESegment or m is Segment26 or m is YOLOESegment26:
                 args[2] = make_divisible(min(args[2], max_channels) * width, 8)
             if m in {
                 Detect,
-                FTSCDetect,
-                ContrastClsFTSCDetect,
-                SRMClsDetect,
                 DetectClsAttention,
                 HVDecoupledDetect,
                 P2NUDFLDetect,
+                FTSCDetect,
+                ContrastClsFTSCDetect,
+                SRMClsDetect,
                 P3NUDFLDetect,
                 YOLOEDetect,
                 Segment,
@@ -2527,27 +2667,7 @@ def parse_model(d, ch, verbose=True):
                 OBB26,
             }:
                 m.legacy = legacy
-        elif m is SemanticSegment:
-            args.append([ch[x] for x in f])  # nc, ch tuple
-        elif m in {v10Detect, v10P3NUDFLDetect}:
-            args.append([ch[x] for x in f])
-        elif m in {v10GCTSDetect, v10GCTSP3NUDFLDetect}:
-            args.append([ch[x] for x in f])
-        elif m is ImagePoolingAttn:
-            args.insert(1, [ch[x] for x in f])  # channels as second arg
-        elif m is RTDETRDecoder:  # special case, channels arg must be passed in index 1
-            args.insert(1, [ch[x] for x in f])
-        elif m is CBLinear:
-            c2 = args[0]
-            c1 = ch[f]
-            args = [c1, c2, *args[1:]]
-        elif m is CBFuse:
-            c2 = ch[f[-1]]
-        elif m in frozenset({TorchVision, Index}):
-            c2 = args[0]
-            c1 = ch[f]
-            args = [*args[1:]]
-        elif m in frozenset({
+        elif m in {
             ContextAwareASRMRefine,
             ASRMCandidateSparseRefine,
             InputGuidedContextRefine,
@@ -2557,7 +2677,7 @@ def parse_model(d, ch, verbose=True):
             P2GuidedDynamicConv,
             P2GuidedLocalCrossAttention,
             P2GuidedDeformConv,
-        }):
+        }:
             c2 = ch[f[0]]
             args = [[ch[x] for x in f], *args]
         elif m is ASRMStructuralPrior:
@@ -2569,7 +2689,7 @@ def parse_model(d, ch, verbose=True):
         elif m is ASRMP4SemanticVerifyResidual:
             c2 = ch[f[0]]
             args = [[ch[x] for x in f], *args]
-        elif m in frozenset({P2ASRMFusion, InputASRMAuxiliaryAttention, InputASRMAttentionGuidedP2}):
+        elif m in {P2ASRMFusion, InputASRMAuxiliaryAttention, InputASRMAttentionGuidedP2}:
             c2 = ch[f[0] if isinstance(f, list) else f]
             args = [c2, *args]
         elif m is ASRMDetailPriorDownsample:
@@ -2583,7 +2703,7 @@ def parse_model(d, ch, verbose=True):
             args = [[ch[x] for x in f], *args]
         elif m is LocalChromaContrast9x9:
             c2 = 1
-        elif m in {SENetV2EnSimAM, SENetV2LocalVarianceSimAM, ResidualSENetV2LocalVarianceSimAM}:
+        elif m is SENetV2EnSimAM:
             c2 = ch[f]
             args = [c2, *args]
         elif m is ASFHighResFusion:
@@ -2607,6 +2727,31 @@ def parse_model(d, ch, verbose=True):
         elif m is ResidualMSSEnSimAM:
             c2 = ch[f]
             args = [c2, *args]
+        elif m is SemanticSegment:
+            args.append([ch[x] for x in f])  # nc, ch tuple
+        elif m in {v10Detect, v10P3NUDFLDetect}:
+            args.append([ch[x] for x in f])
+            # v10Detect historically received only nc/ch, silently dropping
+            # top-level FTSC.  Its constructor now accepts this optional
+            # configuration while stock YAMLs continue to pass None.
+            if m is v10Detect:
+                args.append(ftsc)
+        elif m in {v10GCTSDetect, v10GCTSP3NUDFLDetect}:
+            args.append([ch[x] for x in f])
+        elif m is ImagePoolingAttn:
+            args.insert(1, [ch[x] for x in f])  # channels as second arg
+        elif m is RTDETRDecoder:  # special case, channels arg must be passed in index 1
+            args.insert(1, [ch[x] for x in f])
+        elif m is CBLinear:
+            c2 = args[0]
+            c1 = ch[f]
+            args = [c1, c2, *args[1:]]
+        elif m is CBFuse:
+            c2 = ch[f[-1]]
+        elif m in frozenset({TorchVision, Index}):
+            c2 = args[0]
+            c1 = ch[f]
+            args = [*args[1:]]
         else:
             c2 = ch[f]
 

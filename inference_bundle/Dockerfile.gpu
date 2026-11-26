@@ -11,7 +11,7 @@ RUN pip install --no-cache-dir torch==2.5.1 torchvision==0.20.1 --index-url http
 WORKDIR /app
 COPY inference_bundle/requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r /app/requirements.txt
-COPY ultralytics /app/custom_code/ultralytics
+COPY models_related/ultralytics /app/custom_code/ultralytics
 COPY inference_bundle/*.py /app/ui/
 COPY inference_bundle/recommended_models.json /app/ui/
 COPY inference_bundle/classifier_router_squeezenet_trimmed_128_v1_cuda.onnx /app/ui/

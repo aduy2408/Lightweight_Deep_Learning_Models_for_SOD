@@ -17,9 +17,9 @@ from ultralytics.utils.torch_utils import TORCH_1_11, fuse_conv_and_bn, smart_in
 
 from .block import DFL, SAVPE, BNContrastiveHead, ContrastiveHead, Proto, Proto26, RealNVP, Residual, SwiGLUFFN
 from .conv import Conv, DWConv
+from .ftsc import AnchorFreeFTSCCalibrator, HierarchicalBackgroundSmoothing
 from .transformer import MLP, DeformableTransformerDecoder, DeformableTransformerDecoderLayer
 from .utils import bias_init_with_prob, linear_init
-from .ftsc import AnchorFreeFTSCCalibrator
 
 __all__ = (
     "OBB",
@@ -181,10 +181,20 @@ class Detect(nn.Module):
         box_detail_gate: bool = True,
         p2_offset_regression: bool = False,
         p1_reg_injection: bool = False,
+        ftsc: dict | None = None,
+        hbs: dict | None = None,
+        ghm: dict | None = None,
+        disable_experimental_detect_heads: bool = False,
     ):
         """Initialize the YOLO detection layer with specified number of classes and channels."""
         super().__init__()
         self.nc = nc  # number of classes
+        self.disable_experimental_detect_heads = bool(disable_experimental_detect_heads)
+        self.ftsc_calibrator = (
+            AnchorFreeFTSCCalibrator(ftsc, reg_max) if ftsc and bool(ftsc.get("enabled", True)) else None
+        )
+        self.ghm_config = dict(ghm or {})
+        self.ghm_enabled = bool(self.ghm_config.get("enabled", False))
         self.p1_reg_injection = bool(p1_reg_injection)
         if self.p1_reg_injection:
             self.nl = len(ch) - 1
@@ -200,6 +210,28 @@ class Detect(nn.Module):
             self.nl = len(ch)
             ch_detect = ch
 
+        hbs = dict(hbs or {})
+        self.hbs_enabled = bool(hbs.get("enabled", False))
+        self.hbs_auxiliary_weight = float(hbs.get("auxiliary_weight", 1.0))
+        if self.hbs_auxiliary_weight < 0:
+            raise ValueError("HBS auxiliary_weight must be non-negative.")
+        configured_strides = tuple(int(value) for value in hbs.get("strides", ()))
+        if self.hbs_enabled and len(configured_strides) != self.nl:
+            raise ValueError(
+                f"HBS requires one configured stride per Detect level; got {configured_strides} for {self.nl} levels."
+            )
+        reduction = int(hbs.get("reduction", 4))
+        self.hbs_smoothers = (
+            nn.ModuleList(
+                HierarchicalBackgroundSmoothing(channel, stride, reduction)
+                for channel, stride in zip(ch_detect, configured_strides, strict=False)
+            )
+            if self.hbs_enabled
+            else nn.ModuleList()
+        )
+        self.last_hbs_metrics: dict[str, float] = {}
+        self.hbs_auxiliary_calls = 0
+            
         self.reg_max = reg_max  # DFL channels
         self.no = nc + self.reg_max * 4  # number of outputs per anchor
         self.stride = torch.zeros(self.nl)  # strides computed during build
@@ -259,12 +291,20 @@ class Detect(nn.Module):
         # EXPERIMENTAL: localization quality map heads. These parameters live
         # on the model so the optimizer can update them during LQM training.
         self.loc_quality_enabled = False
-        self.loc_cv = nn.ModuleList(nn.Conv2d(x, 1, 1) for x in ch)
+        self.loc_cv = (
+            nn.ModuleList(nn.Conv2d(x, 1, 1) for x in ch)
+            if not self.disable_experimental_detect_heads
+            else nn.ModuleList()
+        )
         # EXPERIMENTAL: true IoU quality heads. Unlike loc_quality, this branch
         # is inference-visible and learns assigned predicted-box IoU.
         quality_ch = 14 if self.quality_box_features else 0
-        self.cvq = nn.ModuleList(
-            nn.Sequential(Conv(x + quality_ch, c2, 3), Conv(c2, c2, 3), nn.Conv2d(c2, 1, 1)) for x in ch
+        self.cvq = (
+            nn.ModuleList(
+                nn.Sequential(Conv(x + quality_ch, c2, 3), Conv(c2, c2, 3), nn.Conv2d(c2, 1, 1)) for x in ch
+            )
+            if not self.disable_experimental_detect_heads
+            else nn.ModuleList()
         )
 
         if end2end:
@@ -436,17 +476,17 @@ class Detect(nn.Module):
         if getattr(self, "p1_reg_injection", False):
             x_p1 = x[-1]
             x_detect = x[:-1]
-
+            
             # Local subtraction detail extraction on P1
             p1_down = self.p1_downsample(x_p1)
             local_avg = self.p1_local_pool(p1_down)
             L = torch.clamp(p1_down - local_avg, min=0.0)
-
+            
             # Inject only into regression branch of level 0 (P2)
             p2_reg = x_detect[0] + self.p1_alpha * self.p1_zero_conv(self.p1_proj(L))
             box_x = [p2_reg] + [x_detect[i] for i in range(1, self.nl)]
             cls_x = x_detect
-
+            
             preds = self.forward_head(box_x, cls_x=cls_x, **self.one2many)
             if self.end2end:
                 box_x_detach = [xi.detach() for xi in box_x]
@@ -465,6 +505,70 @@ class Detect(nn.Module):
         if self.end2end:
             y = self.postprocess(y.permute(0, 2, 1))
         return y if self.export else (y, preds)
+
+    @staticmethod
+    def _hbs_high_frequency_proxy(feature: torch.Tensor, background_mask: torch.Tensor) -> torch.Tensor:
+        """Return background local-detail magnitude as a cheap non-spectral diagnostic proxy."""
+        detail = (feature - F.avg_pool2d(feature, kernel_size=3, stride=1, padding=1)).abs()
+        denominator = background_mask.sum() * feature.shape[1]
+        return (detail * background_mask).sum() / denominator.clamp_min(1)
+
+    def hbs_auxiliary_predictions(
+        self,
+        features: list[torch.Tensor],
+        batch: dict[str, torch.Tensor],
+    ) -> dict[str, torch.Tensor]:
+        """Run the shared one-to-many head on HBS-enhanced P2--Pn features during training only."""
+        if not self.training:
+            raise RuntimeError("HBS auxiliary predictions are training-only.")
+        if not self.hbs_enabled or not self.hbs_smoothers:
+            raise RuntimeError("HBS auxiliary predictions requested while HBS is disabled.")
+        if len(features) != self.nl:
+            raise ValueError(f"HBS expected {self.nl} feature levels, got {len(features)}.")
+
+        enhanced, metrics = [], {}
+        foreground_fractions, delta_ratios, hf_ratios = [], [], []
+        for level, (smoother, feature) in enumerate(zip(self.hbs_smoothers, features, strict=True), start=2):
+            output, foreground_mask = smoother(feature, batch.get("batch_idx"), batch.get("bboxes"))
+            background_mask = 1 - foreground_mask
+            with torch.no_grad():
+                foreground_fraction = foreground_mask.mean()
+                background_energy = (feature.detach() * background_mask).square().mean().sqrt()
+                delta_energy = ((output.detach() - feature.detach()) * background_mask).square().mean().sqrt()
+                before_hf = self._hbs_high_frequency_proxy(feature.detach(), background_mask)
+                after_hf = self._hbs_high_frequency_proxy(output.detach(), background_mask)
+                delta_ratio = delta_energy / background_energy.clamp_min(1e-9)
+                hf_ratio = after_hf / before_hf.clamp_min(1e-9)
+            metrics.update(
+                {
+                    f"hbs_p{level}_foreground_fraction": float(foreground_fraction.item()),
+                    f"hbs_p{level}_background_delta_ratio": float(delta_ratio.item()),
+                    f"hbs_p{level}_hf_proxy_ratio": float(hf_ratio.item()),
+                    f"hbs_p{level}_kernel_size": float(smoother.kernel_size),
+                }
+            )
+            foreground_fractions.append(foreground_fraction)
+            delta_ratios.append(delta_ratio)
+            hf_ratios.append(hf_ratio)
+            enhanced.append(output)
+
+        metrics.update(
+            {
+                "hbs_foreground_fraction": float(torch.stack(foreground_fractions).mean().item()),
+                "hbs_background_delta_ratio": float(torch.stack(delta_ratios).mean().item()),
+                "hbs_hf_proxy_ratio": float(torch.stack(hf_ratios).mean().item()),
+                "hbs_auxiliary_weight": self.hbs_auxiliary_weight,
+            }
+        )
+        self.last_hbs_metrics = metrics
+        self.hbs_auxiliary_calls += 1
+        return self.forward_head(enhanced, **self.one2many)
+
+    def strip_hbs(self) -> None:
+        """Remove train-only HBS parameters after checkpoint loading for an inference-only model."""
+        self.hbs_smoothers = nn.ModuleList()
+        self.hbs_enabled = False
+        self.last_hbs_metrics = {}
 
     def _inference(
         self, x: dict[str, torch.Tensor], return_quality_debug: bool = False
@@ -620,183 +724,6 @@ class P2NUDFLDetect(Detect):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.register_buffer("p2_dfl_bins", torch.tensor(P2_NUDFL_BINS), persistent=True)
-
-
-class FTSCF5Calibrator(nn.Module):
-    """Lightweight F5 supervision calibrator used after TAL assignment only.
-
-    The module has no inference path.  It follows the YOLO-FTSC F5 recipe:
-    position-Gaussian and detached DFL-distribution evidence are centered per
-    GT, clipped in log space and applied as residual positive-loss weights.
-    """
-
-    def __init__(self, config: dict, reg_max: int) -> None:
-        super().__init__()
-        config = dict(config or {})
-        if str(config.get("policy", "f5")).lower() != "f5":
-            raise ValueError("This project supports FTSC policy='f5' only.")
-        self.reg_max = int(reg_max)
-        self.position_alpha = float(config.get("position_alpha", 6.0))
-        self.entropy_tau = float(config.get("dfl_entropy_tau", 1.0))
-        self.log_clip = float(config.get("log_clip", 0.35))
-        self.warmup_epochs = int(config.get("warmup_epochs", 5))
-        self.ramp_epochs = max(int(config.get("ramp_epochs", 10)), 1)
-        self.apply_cls = bool(config.get("apply_cls", True))
-        self.apply_box = bool(config.get("apply_box", True))
-        self.apply_dfl = bool(config.get("apply_dfl", True))
-        # F5 uses a learnable position strength and fixed DFL strength 1.0.
-        self.position_strength_logit = nn.Parameter(torch.tensor(0.0))
-        self.register_buffer("dfl_strength", torch.tensor(float(config.get("dfl_strength", 1.0))))
-        self.last_metrics: dict[str, float] = {}
-
-    @staticmethod
-    def _center_per_gt(values: torch.Tensor, fg_mask: torch.Tensor, target_gt_idx: torch.Tensor) -> torch.Tensor:
-        groups = target_gt_idx[fg_mask].long()
-        if not values.numel():
-            return values
-        n_groups = int(groups.max().item()) + 1
-        sums = values.new_zeros(n_groups).scatter_add_(0, groups, values)
-        counts = values.new_zeros(n_groups).scatter_add_(0, groups, torch.ones_like(values))
-        return values - sums[groups] / counts[groups].clamp_min(1.0)
-
-    def _ramp(self, epoch: int) -> float:
-        if epoch < self.warmup_epochs:
-            return 0.0
-        return min(1.0, (epoch - self.warmup_epochs + 1) / self.ramp_epochs)
-
-    def forward(self, anchor_points_px, target_bboxes_px, target_gt_idx, fg_mask, pred_distri, epoch: int = 0):
-        if not fg_mask.any():
-            empty = pred_distri.new_empty(0)
-            return {"cls": empty, "box": empty, "dfl": empty, "regularization": pred_distri.sum() * 0.0}
-        points = anchor_points_px.unsqueeze(0).expand(target_bboxes_px.shape[0], -1, -1)[fg_mask]
-        boxes = target_bboxes_px[fg_mask]
-        centers = (boxes[:, :2] + boxes[:, 2:]) * 0.5
-        sizes = (boxes[:, 2:] - boxes[:, :2]).clamp_min(1e-6)
-        position = -0.5 * ((points - centers) / (sizes / self.position_alpha).clamp_min(1e-6)).square().sum(-1)
-        logits = pred_distri[fg_mask].reshape(-1, 4, self.reg_max).float()
-        probs = logits.softmax(-1)
-        entropy = -(probs * probs.clamp_min(1e-9).log()).sum(-1).mean(-1) / math.log(self.reg_max)
-        dfl = (-self.entropy_tau * entropy).detach().to(position.dtype)
-        position = self._center_per_gt(position, fg_mask, target_gt_idx)
-        dfl = self._center_per_gt(dfl, fg_mask, target_gt_idx)
-        strength = 2.0 * self.position_strength_logit.sigmoid()
-        log_weight = (strength * position + self.dfl_strength * dfl).clamp(-self.log_clip, self.log_clip)
-        weight = 1.0 + self._ramp(int(epoch)) * (log_weight.exp() - 1.0)
-        self.last_metrics = {
-            "ftsc_positive_count": float(weight.numel()), "ftsc_position_strength": float(strength.detach()),
-            "ftsc_weight_mean": float(weight.detach().mean()), "ftsc_dfl_entropy_mean": float(entropy.detach().mean()),
-        }
-        one = torch.ones_like(weight)
-        return {"cls": weight if self.apply_cls else one, "box": weight if self.apply_box else one,
-                "dfl": weight if self.apply_dfl else one,
-                "regularization": 1e-4 * (strength - 1.0).square()}
-
-
-# Keep the historical local symbol for YAML/parser compatibility, but use the
-# canonical FTSC implementation shared with the reference FTSC repository.
-# This alias is intentionally placed after the legacy class definition so old
-# imports remain valid while all new heads instantiate AnchorFreeFTSCCalibrator.
-FTSCF5Calibrator = AnchorFreeFTSCCalibrator
-
-
-class SRMClsDetect(Detect):
-    """Detect with SRM-guided classification at P2 and ordinary deeper levels.
-
-    The legacy two-input form ``[F2_reg, F2_cls]`` remains P2-only.  The
-    multi-level form ``[F2_reg, F2_cls, P3, P4]`` keeps the ASRM/semantic gate
-    exclusively on the P2 classification path while P3 and P4 use their
-    unmodified feature for both regression and classification.
-    """
-
-    def __init__(self, nc: int = 80, reg_max: int = 16, end2end: bool = False, ch: tuple = (), *args, **kwargs):
-        if len(ch) not in {2, 4}:
-            raise ValueError(f"SRMClsDetect expects [F2_reg, F2_cls] or [F2_reg, F2_cls, P3, P4], got {ch}")
-        if ch[0] != ch[1]:
-            raise ValueError(f"SRMClsDetect requires matching F2 channels, got {ch}")
-        # ``parse_model`` always appends the YAML-level FTSC field for this
-        # head. Pop it even when it is ``None`` so legacy SRMClsDetect YAMLs
-        # retain the exact Detect constructor arity.
-        ftsc = args[-1] if args else None
-        if args:
-            args = args[:-1]
-        super().__init__(nc, reg_max, end2end, (ch[0], *ch[2:]), *args, **kwargs)
-        self.ftsc_calibrator = FTSCF5Calibrator(ftsc, reg_max) if ftsc and ftsc.get("enabled", True) else None
-        self.last_reg_feature = None
-        self.last_cls_feature = None
-
-    def forward(self, x: list[torch.Tensor]):
-        if len(x) not in {2, 4}:
-            raise ValueError("SRMClsDetect forward expects [F2_reg, F2_cls] or [F2_reg, F2_cls, P3, P4]")
-        reg_x, cls_x, *deep_x = x
-        reg_features = [reg_x, *deep_x]
-        cls_features = [cls_x, *deep_x]
-        self.last_reg_feature = reg_x.detach()
-        self.last_cls_feature = cls_x.detach()
-        preds = self.forward_head(reg_features, cls_x=cls_features, **self.one2many)
-        if self.end2end:
-            one2one = self.forward_head(
-                [feature.detach() for feature in reg_features],
-                cls_x=[feature.detach() for feature in cls_features],
-                **self.one2one,
-            )
-            preds = {"one2many": preds, "one2one": one2one}
-        if self.training:
-            return preds
-        y = self._inference(preds["one2one"] if self.end2end else preds)
-        if self.end2end:
-            y = self.postprocess(y.permute(0, 2, 1))
-        return y if self.export else (y, preds)
-
-
-class FTSCDetect(Detect):
-    """Ordinary multi-level Detect with training-only FTSC-F5 calibration."""
-
-    def __init__(self, nc: int = 80, reg_max: int = 16, end2end: bool = False, ch: tuple = (), *args, **kwargs):
-        ftsc = args[-1] if args else None
-        if args:
-            args = args[:-1]
-        super().__init__(nc, reg_max, end2end, ch, *args, **kwargs)
-        self.ftsc_calibrator = FTSCF5Calibrator(ftsc, reg_max) if ftsc and ftsc.get("enabled", True) else None
-
-
-class ContrastClsFTSCDetect(FTSCDetect):
-    """FTSC-compatible three-level head with separate cls features.
-
-    YAML input order is ``[P2_reg, P2_cls, P3_reg, P3_cls, P4_reg, P4_cls]``.
-    Only the classification branch sees contrast guidance; regression tensors
-    are passed to the inherited box heads unchanged.
-    """
-
-    def __init__(self, nc: int = 80, reg_max: int = 16, end2end: bool = False, ch: tuple = (), *args, **kwargs):
-        if len(ch) != 6:
-            raise ValueError(f"ContrastClsFTSCDetect expects six tensors, got {ch}")
-        if any(ch[i] != ch[i + 1] for i in (0, 2, 4)):
-            raise ValueError(f"Contrast cls/reg channel pairs must match, got {ch}")
-        super().__init__(nc, reg_max, end2end, (ch[0], ch[2], ch[4]), *args, **kwargs)
-        self.last_reg_features = None
-        self.last_cls_features = None
-
-    def forward(self, x: list[torch.Tensor]):
-        if len(x) != 6:
-            raise ValueError("ContrastClsFTSCDetect forward expects [P2r,P2c,P3r,P3c,P4r,P4c]")
-        reg_features = [x[0], x[2], x[4]]
-        cls_features = [x[1], x[3], x[5]]
-        self.last_reg_features = tuple(feature.detach() for feature in reg_features)
-        self.last_cls_features = tuple(feature.detach() for feature in cls_features)
-        preds = self.forward_head(reg_features, cls_x=cls_features, **self.one2many)
-        if self.end2end:
-            one2one = self.forward_head(
-                [feature.detach() for feature in reg_features],
-                cls_x=[feature.detach() for feature in cls_features],
-                **self.one2one,
-            )
-            preds = {"one2many": preds, "one2one": one2one}
-        if self.training:
-            return preds
-        y = self._inference(preds["one2one"] if self.end2end else preds)
-        if self.end2end:
-            y = self.postprocess(y.permute(0, 2, 1))
-        return y if self.export else (y, preds)
 
 
 class HVDecoupledRegression(nn.Module):
@@ -2352,14 +2279,17 @@ class v10Detect(Detect):
 
     end2end = True
 
-    def __init__(self, nc: int = 80, ch: tuple = ()):
+    def __init__(self, nc: int = 80, ch: tuple = (), ftsc: dict | None = None):
         """Initialize the v10Detect object with the specified number of classes and input channels.
 
         Args:
             nc (int): Number of classes.
             ch (tuple): Tuple of channel sizes from backbone feature maps.
         """
-        super().__init__(nc, end2end=True, ch=ch)
+        # FTSC belongs to the one-to-many supervision path.  The E2E loss
+        # explicitly disables it for one-to-one below; keeping ownership on
+        # this head preserves the normal Detect configuration contract.
+        super().__init__(nc, end2end=True, ch=ch, ftsc=ftsc)
         c3 = max(ch[0], min(self.nc, 100))  # channels
         # Light cls head
         self.cv3 = nn.ModuleList(
@@ -2653,7 +2583,7 @@ class DetectClsAttention(Detect):
         if attn_type is None and len(args) > 21:
             attn_type = args[-1]
             args = args[:-1]
-
+            
         super().__init__(*args, **kwargs)
         self.attn_type = str(attn_type or "cbam").lower()
         c_p2 = self.cv2[0][0].conv.in_channels
@@ -2687,14 +2617,102 @@ class DetectClsAttention(Detect):
     def forward(self, x):
         """Forward pass applying attention only to classification branch of level 0 (P2)."""
         cls_x = [self.attn(x[0])] + [x[i] for i in range(1, self.nl)]
-
+        
         preds = self.forward_head(x, cls_x=cls_x, **self.one2many)
         if self.end2end:
             x_detach = [xi.detach() for xi in x]
             cls_x_detach = [self.attn(x_detach[0])] + [x_detach[i] for i in range(1, self.nl)]
             one2one = self.forward_head(x_detach, cls_x=cls_x_detach, **self.one2one)
             preds = {"one2many": preds, "one2one": one2one}
+            
+        if self.training:
+            return preds
+        y = self._inference(preds["one2one"] if self.end2end else preds)
+        if self.end2end:
+            y = self.postprocess(y.permute(0, 2, 1))
+        return y if self.export else (y, preds)
 
+FTSCF5Calibrator = AnchorFreeFTSCCalibrator
+
+
+class SRMClsDetect(Detect):
+    """Detect with SRM-guided classification at P2 and ordinary deeper levels."""
+
+    def __init__(self, nc: int = 80, reg_max: int = 16, end2end: bool = False, ch: tuple = (), *args, **kwargs):
+        if len(ch) not in {2, 4}:
+            raise ValueError(f"SRMClsDetect expects [F2_reg, F2_cls] or [F2_reg, F2_cls, P3, P4], got {ch}")
+        if ch[0] != ch[1]:
+            raise ValueError(f"SRMClsDetect requires matching F2 channels, got {ch}")
+        ftsc = args[-1] if args else None
+        if args:
+            args = args[:-1]
+        super().__init__(nc, reg_max, end2end, (ch[0], *ch[2:]), *args, **kwargs)
+        self.ftsc_calibrator = FTSCF5Calibrator(ftsc, reg_max) if ftsc and ftsc.get("enabled", True) else None
+        self.last_reg_feature = None
+        self.last_cls_feature = None
+
+    def forward(self, x: list[torch.Tensor]):
+        if len(x) not in {2, 4}:
+            raise ValueError("SRMClsDetect forward expects [F2_reg, F2_cls, P3, P4]")
+        reg_x, cls_x, *deep_x = x
+        reg_features = [reg_x, *deep_x]
+        cls_features = [cls_x, *deep_x]
+        self.last_reg_feature = reg_x.detach()
+        self.last_cls_feature = cls_x.detach()
+        preds = self.forward_head(reg_features, cls_x=cls_features, **self.one2many)
+        if self.end2end:
+            one2one = self.forward_head(
+                [feature.detach() for feature in reg_features],
+                cls_x=[feature.detach() for feature in cls_features],
+                **self.one2one,
+            )
+            preds = {"one2many": preds, "one2one": one2one}
+        if self.training:
+            return preds
+        y = self._inference(preds["one2one"] if self.end2end else preds)
+        if self.end2end:
+            y = self.postprocess(y.permute(0, 2, 1))
+        return y if self.export else (y, preds)
+
+
+class FTSCDetect(Detect):
+    """Ordinary multi-level Detect with training-only FTSC-F5 calibration."""
+
+    def __init__(self, nc: int = 80, reg_max: int = 16, end2end: bool = False, ch: tuple = (), *args, **kwargs):
+        ftsc = args[-1] if args else None
+        if args:
+            args = args[:-1]
+        super().__init__(nc, reg_max, end2end, ch, *args, **kwargs)
+        self.ftsc_calibrator = FTSCF5Calibrator(ftsc, reg_max) if ftsc and ftsc.get("enabled", True) else None
+
+
+class ContrastClsFTSCDetect(FTSCDetect):
+    """FTSC-compatible multi-level head with separate regression/classification features."""
+
+    def __init__(self, nc: int = 80, reg_max: int = 16, end2end: bool = False, ch: tuple = (), *args, **kwargs):
+        if len(ch) != 6:
+            raise ValueError(f"ContrastClsFTSCDetect expects six tensors, got {ch}")
+        if any(ch[i] != ch[i + 1] for i in (0, 2, 4)):
+            raise ValueError(f"Contrast cls/reg channel pairs must match, got {ch}")
+        super().__init__(nc, reg_max, end2end, (ch[0], ch[2], ch[4]), *args, **kwargs)
+        self.last_reg_features = None
+        self.last_cls_features = None
+
+    def forward(self, x: list[torch.Tensor]):
+        if len(x) != 6:
+            raise ValueError("ContrastClsFTSCDetect forward expects [P2r,P2c,P3r,P3c,P4r,P4c]")
+        reg_features = [x[0], x[2], x[4]]
+        cls_features = [x[1], x[3], x[5]]
+        self.last_reg_features = tuple(feature.detach() for feature in reg_features)
+        self.last_cls_features = tuple(feature.detach() for feature in cls_features)
+        preds = self.forward_head(reg_features, cls_x=cls_features, **self.one2many)
+        if self.end2end:
+            one2one = self.forward_head(
+                [feature.detach() for feature in reg_features],
+                cls_x=[feature.detach() for feature in cls_features],
+                **self.one2one,
+            )
+            preds = {"one2many": preds, "one2one": one2one}
         if self.training:
             return preds
         y = self._inference(preds["one2one"] if self.end2end else preds)
